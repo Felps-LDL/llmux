@@ -94,6 +94,30 @@ services:
       timeout: 5s
       retries: 10
 
+  rabbitmq:
+    image: rabbitmq:4.4-management-alpine
+    # O RabbitMQ chama o nó de rabbit@<hostname> e guarda os dados numa pasta com esse
+    # nome. Sem um hostname fixo, o compose usa o id do container, que muda a cada
+    # recriação: o nó novo ignoraria o volume, e as mensagens na fila sumiriam.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: llmux
+      # Padrão só para desenvolvimento, como a senha do Postgres.
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-llmux}
+    volumes:
+      # Com volume, ao contrário do Redis: a fila guarda eventos de uso ainda não
+      # gravados no Postgres, que são custo, e não dado que se reconstrói.
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "127.0.0.1:5672:5672"
+      # A interface de gerência, para ver filas, mensagens e a dead-letter.
+      - "127.0.0.1:15672:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
   prometheus:
     image: prom/prometheus:v3.12.0
     volumes:
@@ -128,3 +152,4 @@ services:
 volumes:
   ollama-models:
   postgres-data:
+  rabbitmq-data:
