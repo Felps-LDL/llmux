@@ -18,13 +18,12 @@ testes automatizados, CI/CD, observabilidade, Kubernetes, mensageria.
 
 ## Estado atual
 
-Fase: **3** (código concluído na branch `fase-3`; falta o PR com CI verde e as perguntas)
-Última coisa concluída: Fase 3 inteira — logs JSON com request_id e trace_id, métricas
-Prometheus numa porta própria (com regras de cardinalidade), tracing OpenTelemetry com um
-span por dependência e por tentativa, e Prometheus, Jaeger e Grafana no compose, com painel
-versionado e prints no README (ADR 0005). Por decisão do Felipe, nas Fases 2 e 3 Claude
-escreve o código e as mensagens de commit; ele revisa e responde perguntas de cenário.
-Pendentes para o fechamento: duas perguntas de cenário da fase e as cinco de entrevista.
+Fase: **4** (iniciada na branch `fase-4`; primeira decisão: o broker da fila de uso)
+Última coisa concluída: Fase 3 fechada no PR #4 (logs JSON com request_id e trace_id,
+métricas Prometheus, tracing OpenTelemetry, Prometheus, Jaeger e Grafana no compose, ADR
+0005). CI verde. Perguntas de fechamento respondidas depois de revisão. Por decisão do
+Felipe, também na Fase 4 Claude escreve o código e as mensagens de commit; ele revisa e
+responde perguntas de cenário.
 
 > Mantenha estas duas linhas atualizadas ao fim de cada sessão.
 
