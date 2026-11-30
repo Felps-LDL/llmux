@@ -33,6 +33,21 @@ existe; nenhum entra sem passar pela fase em andamento.
   e chamam o provedor duas vezes. Um singleflight resolveria dentro de uma réplica;
   entre réplicas, seria preciso uma trava no Redis. Origem: Fase 2, cache exato.
 
+## Uso e mensageria
+
+- **Particionamento ou retenção da tabela de uso.** Ela cresce uma linha por pedido, e é
+  também o que garante a idempotência do worker, pelo `ON CONFLICT` no id do evento: não
+  dá para apagar linhas sem pensar em como uma reentrega tardia seria detectada.
+  Particionar por mês resolve o tamanho, com um cuidado: no Postgres, o `UNIQUE` de uma
+  tabela particionada precisa incluir a chave de partição. A chave tem que ser a hora em
+  que o gateway criou o evento, que viaja nele, e não a hora da gravação: uma reentrega
+  tardia gravada no mês seguinte cairia em outra partição e passaria pelo `ON CONFLICT`.
+  Origem: Fase 4, ADR 0006.
+- **Fase 5: `terminationGracePeriodSeconds: 60` no deployment do gateway.** O pior caso do
+  desligamento é de 45 s (30 de pedidos em andamento, 10 de dreno no broker e 5 de
+  contingência). Com o padrão de 30 s, o `SIGKILL` cortaria o dreno. Origem: Fase 4,
+  ADR 0006.
+
 ## CI
 
 - **`actionlint` no CI.** Hoje um erro no `ci.yml` só aparece quando o

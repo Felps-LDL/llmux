@@ -219,6 +219,7 @@ Cada decisão relevante tem um ADR em [`docs/decisions/`](docs/decisions/).
 - [0003 — Fallback e circuit breaker](docs/decisions/0003-fallback-e-circuit-breaker.md)
 - [0004 — Rate limit com reserva e acerto](docs/decisions/0004-rate-limit-com-reserva-e-acerto.md)
 - [0005 — Observabilidade com os três sinais ligados pelo contexto](docs/decisions/0005-observabilidade-com-tres-sinais.md)
+- [0006 — O evento de uso quando o broker está indisponível](docs/decisions/0006-evento-de-uso-com-broker-indisponivel.md)
 
 ## Custo
 
