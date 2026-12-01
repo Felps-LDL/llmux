@@ -38,6 +38,7 @@ type Server struct {
 	defaultLimits ratelimit.Limits
 	cache         ResponseCache
 	metrics       *telemetry.Metrics
+	usage         UsageSink
 }
 
 // Options são as dependências do Server. Uma struct, e não argumentos, porque
@@ -54,11 +55,13 @@ type Options struct {
 	Cache ResponseCache
 	// Metrics nil não mede nada.
 	Metrics *telemetry.Metrics
+	// Usage nil não registra o uso.
+	Usage UsageSink
 }
 
 // New cria um Server.
 func New(o Options) *Server {
-	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics}
+	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage}
 }
 
 // Handler devolve o http.Handler com as rotas da API.
@@ -191,6 +194,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Llmux-Provider", entry.Provider)
 			info.provider = entry.Provider
 			writeCompletion(w, in.Model, entry.Response)
+			s.emitUsage(r.Context(), in.Model, entry.Provider, entry.Model, entry.Response.Usage, 0, true)
 			return
 		}
 		info.setCache(w, "miss")
@@ -207,10 +211,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	rsv.settle(r.Context(), res.Response.Usage.PromptTokens+res.Response.Usage.CompletionTokens)
 
-	s.recordUsage(r.Context(), w, res.Provider, res.Model, res.Response.Usage)
+	cost := s.recordUsage(r.Context(), w, res.Provider, res.Model, res.Response.Usage)
 	w.Header().Set("X-Llmux-Provider", res.Provider)
 	info.provider = res.Provider
 	writeCompletion(w, in.Model, *res.Response)
+	s.emitUsage(r.Context(), in.Model, res.Provider, res.Model, res.Response.Usage, cost, false)
 
 	// Depois de responder: o cliente não precisa esperar a gravação.
 	if cacheable {
@@ -245,14 +250,15 @@ func writeCompletion(w http.ResponseWriter, model string, resp provider.ChatResp
 // declarado antes do corpo) e mede os tokens e o custo. O provedor já respondeu e
 // cobrou: um erro de preço não pode custar a resposta ao cliente. A carga da config
 // impede que isso aconteça em produção.
-func (s *Server) recordUsage(ctx context.Context, w http.ResponseWriter, providerName, model string, u provider.Usage) {
+func (s *Server) recordUsage(ctx context.Context, w http.ResponseWriter, providerName, model string, u provider.Usage) int64 {
 	cost, err := s.prices.Cost(providerName, model, u)
 	if err != nil {
 		slog.ErrorContext(ctx, "calculando custo", "error", err)
-		return
+		return 0
 	}
 	w.Header().Set(costHeader, strconv.FormatInt(int64(cost), 10))
 	s.metrics.ObserveUsage(providerName, model, keyFrom(ctx).ID, u.PromptTokens, u.CompletionTokens, int64(cost))
+	return int64(cost)
 }
 
 func toProviderRequest(in chatRequest) (provider.ChatRequest, error) {

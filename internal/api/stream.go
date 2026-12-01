@@ -110,7 +110,10 @@ func (s *Server) streamCompletions(w http.ResponseWriter, r *http.Request, in ch
 		slog.WarnContext(r.Context(), "stream sem uso, custo desconhecido")
 	} else {
 		rsv.settle(r.Context(), u.PromptTokens+u.CompletionTokens)
-		s.recordUsage(r.Context(), w, res.Provider, res.Model, *u)
+		cost := s.recordUsage(r.Context(), w, res.Provider, res.Model, *u)
+		// Já, e não depois das últimas escritas: o provedor cobrou quando o uso
+		// chegou, e um cliente que desiste agora faria o código sair antes delas.
+		s.emitUsage(r.Context(), in.Model, res.Provider, res.Model, *u, cost, false)
 		if in.StreamOptions.IncludeUsage {
 			out := base
 			out.Choices = []chunkChoice{}

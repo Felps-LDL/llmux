@@ -22,10 +22,12 @@ import (
 	"github.com/Felps-LDL/llmux/internal/api"
 	"github.com/Felps-LDL/llmux/internal/cache"
 	"github.com/Felps-LDL/llmux/internal/config"
+	"github.com/Felps-LDL/llmux/internal/emitter"
 	"github.com/Felps-LDL/llmux/internal/provider"
 	"github.com/Felps-LDL/llmux/internal/provider/anthropic"
 	"github.com/Felps-LDL/llmux/internal/provider/ollama"
 	"github.com/Felps-LDL/llmux/internal/provider/openai"
+	"github.com/Felps-LDL/llmux/internal/queue"
 	"github.com/Felps-LDL/llmux/internal/ratelimit"
 	"github.com/Felps-LDL/llmux/internal/router"
 	"github.com/Felps-LDL/llmux/internal/store"
@@ -54,6 +56,7 @@ const (
 
 	databaseURLEnv = "LLMUX_DATABASE_URL"
 	redisURLEnv    = "LLMUX_REDIS_URL"
+	rabbitMQURLEnv = "LLMUX_RABBITMQ_URL"
 	// Prazo para alcançar o banco na subida: no compose, o healthcheck já garantiu
 	// que ele está pronto, então esperar mais só atrasaria um erro de configuração.
 	dbConnectTimeout = 10 * time.Second
@@ -68,6 +71,7 @@ type settings struct {
 	ConfigPath  string
 	DatabaseURL string
 	RedisURL    string
+	RabbitMQURL string
 	LogLevel    string
 }
 
@@ -86,6 +90,7 @@ func loadSettings(getenv func(string) string) settings {
 	}
 	s.DatabaseURL = getenv(databaseURLEnv)
 	s.RedisURL = getenv(redisURLEnv)
+	s.RabbitMQURL = getenv(rabbitMQURLEnv)
 	s.LogLevel = getenv("LLMUX_LOG_LEVEL")
 	return s
 }
@@ -298,6 +303,21 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 
 	metrics := telemetry.NewMetrics(r.CircuitStates)
 
+	// A variável ausente é erro de configuração; o broker fora do ar, não: é o caso que
+	// o ADR 0006 trata, e o emissor manda os eventos para a contingência.
+	if s.RabbitMQURL == "" {
+		return fmt.Errorf("a variável %s é obrigatória", rabbitMQURLEnv)
+	}
+	publisher := queue.NewPublisher(s.RabbitMQURL)
+	defer func() { _ = publisher.Close() }()
+	usageEmitter := emitter.New(publisher, store.New(pool), metrics, emitter.DefaultOptions())
+	go usageEmitter.Run()
+	// Os defer rodam na ordem inversa: este roda antes do Close do publicador e do
+	// pool, registrados antes. Quando ele roda, o servidor HTTP já terminou os pedidos
+	// em andamento (etapa 1 do ADR 0006), e o emissor esvazia o buffer (etapas 2 e 3)
+	// com o broker e o Postgres ainda abertos.
+	defer usageEmitter.Close()
+
 	// As portas são abertas antes de anunciar os endereços, para uma porta ocupada ser
 	// um erro na subida. Usa context.Background porque o ctx só significa "encerrar".
 	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", s.Addr)
@@ -324,6 +344,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		// um segundo Redis seria mais uma peça para operar sem ganho.
 		Cache:   cache.New(rdb, cfg.CacheTTL),
 		Metrics: metrics,
+		Usage:   usageEmitter,
 	}).Handler()
 
 	return serveAll(ctx, []listener{{ln, handler}, {mln, metrics.Handler()}})

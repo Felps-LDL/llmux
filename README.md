@@ -141,7 +141,7 @@ Para desenvolver sem o gateway em container, com Go 1.27, golangci-lint 2.x e o
 ```
 ollama pull llama3.2
 cp config.example.json config.json
-docker compose -f deploy/docker-compose.yml up -d postgres redis
+docker compose -f deploy/docker-compose.yml up -d postgres redis rabbitmq
 go run ./cmd/gateway keys create -name eu   # com LLMUX_DATABASE_URL, como em make run
 make run
 ```
@@ -171,6 +171,7 @@ Variáveis de ambiente:
 | `LLMUX_CONFIG` | `config.json` | caminho do arquivo de configuração |
 | `LLMUX_DATABASE_URL` | — | obrigatória; o Postgres das chaves de API (`make run` usa o do compose) |
 | `LLMUX_REDIS_URL` | — | obrigatória; o Redis do rate limit (`make run` usa o do compose) |
+| `LLMUX_RABBITMQ_URL` | — | obrigatória; o broker dos eventos de uso. Fora do ar, os eventos vão para a contingência no Postgres (ADR 0006) |
 | `LLMUX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |
 | `LLMUX_METRICS_ADDR` | `:2112` | endereço do `/metrics` do Prometheus, separado da API |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | coletor OTLP/HTTP dos traces; sem ela, o tracing fica desligado |

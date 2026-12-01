@@ -3,6 +3,7 @@ TAG   ?= dev
 # O Postgres do docker-compose, para make run; sobrescreva pelo ambiente.
 LLMUX_DATABASE_URL ?= postgres://llmux:llmux@localhost:5432/llmux?sslmode=disable
 LLMUX_REDIS_URL ?= redis://localhost:6379/0
+LLMUX_RABBITMQ_URL ?= amqp://llmux:llmux@localhost:5672/
 
 .PHONY: all build test lint run docker-build up down clean
 
@@ -19,7 +20,7 @@ lint:
 	golangci-lint run
 
 run:
-	LLMUX_DATABASE_URL='$(LLMUX_DATABASE_URL)' LLMUX_REDIS_URL='$(LLMUX_REDIS_URL)' go run ./cmd/gateway
+	LLMUX_DATABASE_URL='$(LLMUX_DATABASE_URL)' LLMUX_REDIS_URL='$(LLMUX_REDIS_URL)' LLMUX_RABBITMQ_URL='$(LLMUX_RABBITMQ_URL)' go run ./cmd/gateway
 
 docker-build:
 	docker build -t $(IMAGE):$(TAG) .

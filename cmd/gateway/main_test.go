@@ -122,6 +122,8 @@ func TestRun(t *testing.T) {
 		// Uma porta sem Redis: o gateway precisa subir mesmo assim, com um aviso,
 		// porque o rate limit falha aberto.
 		"LLMUX_REDIS_URL": "redis://127.0.0.1:1/0",
+		// E sem broker: o gateway sobe, e os eventos iriam para a contingência.
+		"LLMUX_RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:1/",
 	}), &out)
 	if err != nil {
 		t.Fatalf("run() erro inesperado: %v", err)
@@ -152,6 +154,7 @@ func TestRunNaoSobeSemVariaveisDosServicos(t *testing.T) {
 	}{
 		{name: "sem banco", env: map[string]string{}, want: "LLMUX_DATABASE_URL"},
 		{name: "sem Redis", env: map[string]string{"LLMUX_DATABASE_URL": databaseURL(t)}, want: "LLMUX_REDIS_URL"},
+		{name: "sem RabbitMQ", env: map[string]string{"LLMUX_DATABASE_URL": databaseURL(t), "LLMUX_REDIS_URL": "redis://127.0.0.1:1/0"}, want: "LLMUX_RABBITMQ_URL"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
