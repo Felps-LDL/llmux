@@ -71,12 +71,35 @@ func TestRecordUsageGravaCadaEventoUmaVez(t *testing.T) {
 	}
 }
 
-// Um evento de uma chave que não existe é um evento inválido: o worker precisa
-// receber um erro, para mandá-lo à dead-letter, e não gravá-lo solto.
-func TestRecordUsageRecusaChaveInexistente(t *testing.T) {
+// Um evento que o banco recusa pelo conteúdo precisa sair com ErrInvalidUsage: é o
+// que diz ao worker para mandá-lo à dead-letter. Um erro genérico o faria tentar de
+// novo para sempre, como se o banco estivesse fora do ar.
+func TestRecordUsageClassificaEventoInvalido(t *testing.T) {
 	reset(t)
-	if _, err := store.New(pool).RecordUsage(t.Context(), newEvent(999)); err == nil {
-		t.Error("RecordUsage com chave inexistente: want erro")
+	key := newKey(t)
+	negative := newEvent(key)
+	negative.PromptTokens = -1
+
+	for name, e := range map[string]usage.Event{"chave inexistente": newEvent(999), "tokens negativos": negative} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := store.New(pool).RecordUsage(t.Context(), e); !errors.Is(err, store.ErrInvalidUsage) {
+				t.Errorf("erro = %v, want %v", err, store.ErrInvalidUsage)
+			}
+		})
+	}
+}
+
+// O banco fora do ar não é um evento inválido: o erro não pode ter ErrInvalidUsage,
+// senão o worker mandaria eventos bons para a dead-letter numa queda do Postgres.
+func TestRecordUsageNaoClassificaFalhaDeConexaoComoInvalida(t *testing.T) {
+	reset(t)
+	e := newEvent(newKey(t))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := store.New(pool).RecordUsage(ctx, e)
+	if err == nil || errors.Is(err, store.ErrInvalidUsage) {
+		t.Errorf("erro = %v, want um erro que não seja %v", err, store.ErrInvalidUsage)
 	}
 }
 

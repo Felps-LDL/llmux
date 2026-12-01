@@ -3,12 +3,19 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Felps-LDL/llmux/internal/usage"
 )
+
+// ErrInvalidUsage indica um evento que o banco recusa pelo conteúdo, como uma chave de
+// API inexistente ou tokens negativos. Tentar de novo nunca vai dar certo: o worker o
+// manda para a dead-letter, e não o confunde com o banco fora do ar.
+var ErrInvalidUsage = errors.New("store: evento de uso inválido")
 
 // RecordUsage grava um evento de uso e diz se ele era novo. Um evento repetido é
 // esperado: a entrega é pelo menos uma vez (ADR 0006), e o worker pode receber a
@@ -23,6 +30,12 @@ func (s *Store) RecordUsage(ctx context.Context, e usage.Event) (bool, error) {
 		e.ID, e.CreatedAt, e.RequestID, e.APIKeyID, e.LogicalModel,
 		e.Provider, e.Model, e.PromptTokens, e.CompletionTokens, e.CostPicodollars, e.Cached)
 	if err != nil {
+		// A classe 23 do SQLSTATE são as violações de integridade: chave estrangeira,
+		// CHECK, NOT NULL. Todas dizem "este dado nunca vai entrar".
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && len(pgErr.Code) == 5 && pgErr.Code[:2] == "23" {
+			return false, fmt.Errorf("%w: %w", ErrInvalidUsage, err)
+		}
 		return false, fmt.Errorf("store: gravando uso: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
