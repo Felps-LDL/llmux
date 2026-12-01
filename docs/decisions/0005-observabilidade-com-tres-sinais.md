@@ -83,8 +83,14 @@ Prometheus já fala direto.
 chave de API, e um erro na autenticação esconderia as métricas justamente quando elas
 mais importam.
 
-**Exportador de traces por gRPC.** É o mesmo protocolo, mas traria o gRPC inteiro como
-dependência.
+**Exportador de traces por gRPC.** É o mesmo protocolo. O HTTP foi escolhido porque
+passa por qualquer proxy ou balanceador HTTP, sem exigir HTTP/2 de ponta a ponta, e se
+depura com `curl`.
+
+*Correção feita na Fase 4:* a primeira versão deste ADR dizia que o HTTP evitava
+trazer o gRPC como dependência. Não evita. O pacote de configuração do exportador por
+HTTP (`otlptracehttp/internal/otlpconfig`) importa o gRPC, e o cliente inteiro vai
+para o binário de qualquer jeito, como mostrou o `go tool nm` no binário do gateway.
 
 **Propagar o `traceparent` para os provedores**, que é o padrão do `otelhttp`.
 Descartado pelo motivo acima: terceiros não usam o id e ganham uma informação interna.

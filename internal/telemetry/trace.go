@@ -29,8 +29,9 @@ func SetupTracing(ctx context.Context, getenv func(string) string) (shutdown fun
 		return func(context.Context) error { return nil }, nil
 	}
 
-	// OTLP por HTTP, e não por gRPC: o mesmo protocolo, sem trazer o gRPC inteiro
-	// como dependência.
+	// OTLP por HTTP, e não por gRPC: passa por qualquer proxy ou balanceador HTTP e se
+	// depura com curl. Não evita o gRPC no binário: o pacote de configuração deste
+	// exportador o importa (ver o ADR 0005).
 	exporter, err := otlptracehttp.New(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("tracing: criando o exportador: %w", err)
