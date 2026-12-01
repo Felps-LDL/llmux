@@ -29,6 +29,8 @@ type Metrics struct {
 	tokens    *prometheus.CounterVec
 	cost      *prometheus.CounterVec
 	cacheHits prometheus.Counter
+	spilled   prometheus.Counter
+	lost      prometheus.Counter
 }
 
 // NewMetrics cria as métricas num registro próprio, e não no global do pacote: dois
@@ -70,6 +72,16 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 			Name: "llm_cache_hits_total",
 			Help: "Pedidos respondidos pelo cache, sem chamar o provedor.",
 		}),
+		spilled: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "llm_usage_events_spilled_total",
+			Help: "Eventos de uso que não chegaram ao broker e foram para a contingência no Postgres.",
+		}),
+		// É o contador que um alerta deve olhar: o ADR 0006 aceita perder eventos só
+		// numa morte abrupta ou com o broker e o Postgres fora juntos, e promete medir.
+		lost: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "llm_usage_events_lost_total",
+			Help: "Eventos de uso perdidos: nem o broker nem a contingência os receberam.",
+		}),
 	}
 	m.registry.MustRegister(
 		m.requests,
@@ -78,6 +90,8 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 		m.tokens,
 		m.cost,
 		m.cacheHits,
+		m.spilled,
+		m.lost,
 		circuitCollector{states: circuits},
 		// Memória, goroutines e GC do próprio processo: o básico para saber se o
 		// problema é o gateway, e não o provedor.
@@ -128,6 +142,22 @@ func (m *Metrics) CacheHit() {
 		return
 	}
 	m.cacheHits.Inc()
+}
+
+// UsageSpilled registra eventos derramados na contingência.
+func (m *Metrics) UsageSpilled(n int) {
+	if m == nil {
+		return
+	}
+	m.spilled.Add(float64(n))
+}
+
+// UsageLost registra eventos perdidos.
+func (m *Metrics) UsageLost(n int) {
+	if m == nil {
+		return
+	}
+	m.lost.Add(float64(n))
 }
 
 func orNone(s string) string {
