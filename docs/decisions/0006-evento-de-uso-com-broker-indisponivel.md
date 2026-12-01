@@ -99,6 +99,13 @@ A decisão só está entregue com um teste de integração que derruba o broker 
 
 Sem esse teste, metade deste ADR é intenção.
 
+**Cumprido** em `internal/acceptance/usage_test.go`, com as peças de verdade e o broker
+derrubado por um proxy TCP. Com 60 pedidos, um buffer de 10 e um lote de 5, 45 eventos
+vão para a contingência e 15 ficam na memória, e todos chegam ao Postgres uma vez só.
+O teste também republica 10 eventos já gravados e exige a dead-letter vazia: a chave
+primária sozinha já impede a linha duplicada, e é o `ON CONFLICT` que faz uma
+reentrega ser um sucesso, e não uma violação de integridade mandada à dead-letter.
+
 ## Consequências
 
 - **Perda possível, e medida:** os eventos no buffer numa morte abrupta do gateway
