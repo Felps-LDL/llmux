@@ -67,6 +67,16 @@ func (s *Store) SpillUsage(ctx context.Context, events []usage.Event) error {
 	return nil
 }
 
+// OutboxDepth conta os eventos na contingência. Uma contingência que não esvazia com
+// o broker de volta é o sinal de que a drenagem parou.
+func (s *Store) OutboxDepth(ctx context.Context) (int, error) {
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM usage_outbox`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: contando a contingência: %w", err)
+	}
+	return n, nil
+}
+
 // PublishFunc publica eventos e devolve os ids que o broker confirmou. Pode confirmar
 // só uma parte e devolver um erro junto.
 type PublishFunc func(ctx context.Context, events []usage.Event) (confirmed []string, err error)

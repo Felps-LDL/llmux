@@ -47,6 +47,15 @@ existe; nenhum entra sem passar pela fase em andamento.
   desligamento é de 45 s (30 de pedidos em andamento, 10 de dreno no broker e 5 de
   contingência). Com o padrão de 30 s, o `SIGKILL` cortaria o dreno. Origem: Fase 4,
   ADR 0006.
+- **Fase 5: o HPA do worker lê `max by (queue) (llm_queue_depth{queue="llmux.usage"})`.**
+  `max`, e não `sum`: cada réplica do gateway informa o mesmo número. Precisa de um
+  adaptador de métricas externas (prometheus-adapter ou KEDA), uma decisão da Fase 5.
+- **Alertas sobre as filas.** Dead-letter acima de zero (alguém precisa olhar) e
+  contingência acima de zero por mais de alguns minutos com o broker no ar (a drenagem
+  parou). Hoje as séries existem, mas não há Alertmanager no compose. Origem: Fase 4.
+- **Gravação em lote no worker.** Hoje é um `INSERT` por mensagem; com prefetch de 20,
+  dá para juntar um lote e dar ack em todas depois de um `INSERT` só. Só vale medir
+  quando a fila não esvaziar com algumas réplicas. Origem: Fase 4.
 
 ## CI
 

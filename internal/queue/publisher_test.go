@@ -293,3 +293,47 @@ func TestMensagemQueDerrubaOWorkerVaiParaADeadLetterNoLimite(t *testing.T) {
 		t.Errorf("quedas até a dead-letter = %d, want %d", quedas, queue.DeliveryLimit+1)
 	}
 }
+
+// Verifica a leitura do tamanho das filas contra o broker de verdade, e que ela se
+// recupera de uma queda: o medidor roda num laço sem fim, e um canal morto não pode
+// deixá-lo cego para sempre.
+func TestInspectorLeOTamanhoDasFilasEReconecta(t *testing.T) {
+	channel(t) // declara e esvazia as filas: o teste conta mensagens exatas
+	p := queue.NewPublisher(brokerURL)
+	defer func() { _ = p.Close() }()
+	if _, err := p.Publish(t.Context(), []usage.Event{newEvent(), newEvent(), newEvent()}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	insp := queue.NewInspector(brokerURL)
+	defer func() { _ = insp.Close() }()
+
+	read := func() map[string]int {
+		t.Helper()
+		var depths map[string]int
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			d, err := insp.Depths()
+			if err == nil && d[queue.UsageQueue] == 3 {
+				return d
+			}
+			depths = d
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("Depths = %v, want 3 na fila de uso", depths)
+		return nil
+	}
+	if d := read(); d[queue.DeadLetterQueue] != 0 {
+		t.Errorf("dead-letter = %d, want 0", d[queue.DeadLetterQueue])
+	}
+
+	if code, _, err := container.Exec(t.Context(), []string{"rabbitmqctl", "close_all_connections", "teste"}); err != nil || code != 0 {
+		t.Fatalf("derrubando as conexões: código %d, erro %v", code, err)
+	}
+	time.Sleep(time.Second)
+	// Uma tentativa só: com várias, uma leitura falha seguida de uma reconexão também
+	// passaria, e essa leitura falha apagaria a série por um ciclo com o broker no ar.
+	d, err := insp.Depths()
+	if err != nil || d[queue.UsageQueue] != 3 {
+		t.Fatalf("primeira leitura depois da queda = (%v, %v), want 3 na fila de uso", d, err)
+	}
+}

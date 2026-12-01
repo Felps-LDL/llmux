@@ -22,6 +22,7 @@ import (
 	"github.com/Felps-LDL/llmux/internal/api"
 	"github.com/Felps-LDL/llmux/internal/cache"
 	"github.com/Felps-LDL/llmux/internal/config"
+	"github.com/Felps-LDL/llmux/internal/depth"
 	"github.com/Felps-LDL/llmux/internal/emitter"
 	"github.com/Felps-LDL/llmux/internal/provider"
 	"github.com/Felps-LDL/llmux/internal/provider/anthropic"
@@ -57,6 +58,10 @@ const (
 	databaseURLEnv = "LLMUX_DATABASE_URL"
 	redisURLEnv    = "LLMUX_REDIS_URL"
 	rabbitMQURLEnv = "LLMUX_RABBITMQ_URL"
+
+	// O mesmo intervalo de coleta do Prometheus no compose: ler mais vezes não daria
+	// dado novo a ninguém.
+	depthInterval = 5 * time.Second
 	// Prazo para alcançar o banco na subida: no compose, o healthcheck já garantiu
 	// que ele está pronto, então esperar mais só atrasaria um erro de configuração.
 	dbConnectTimeout = 10 * time.Second
@@ -278,6 +283,22 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	// em andamento (etapa 1 do ADR 0006), e o emissor esvazia o buffer (etapas 2 e 3)
 	// com o broker e o Postgres ainda abertos.
 	defer usageEmitter.Close()
+
+	// O medidor para com o ctx, no começo do desligamento. O Close da conexão espera ele
+	// sair: fechar com uma leitura em andamento é uma corrida pela mesma conexão. O
+	// cancelamento próprio cobre os retornos por erro, em que o ctx de fora segue vivo.
+	inspector := queue.NewInspector(s.RabbitMQURL)
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		depth.Poll(pollCtx, depthInterval, inspector, store.New(pool), metrics)
+	}()
+	defer func() {
+		stopPoll()
+		<-pollDone
+		_ = inspector.Close()
+	}()
 
 	// As portas são abertas antes de anunciar os endereços, para uma porta ocupada ser
 	// um erro na subida. Usa context.Background porque o ctx só significa "encerrar".

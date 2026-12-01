@@ -31,6 +31,7 @@ type Metrics struct {
 	cacheHits prometheus.Counter
 	spilled   prometheus.Counter
 	lost      prometheus.Counter
+	depth     *prometheus.GaugeVec
 }
 
 // NewMetrics cria as métricas num registro próprio, e não no global do pacote: dois
@@ -82,6 +83,12 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 			Name: "llm_usage_events_lost_total",
 			Help: "Eventos de uso perdidos: nem o broker nem a contingência os receberam.",
 		}),
+		// Cada réplica do gateway informa o mesmo número: uma consulta precisa de max,
+		// e não de sum, senão três réplicas triplicariam a fila.
+		depth: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "llm_queue_depth",
+			Help: "Mensagens esperando em cada fila: a de uso, a dead-letter e a contingência no Postgres.",
+		}, []string{"queue"}),
 	}
 	m.registry.MustRegister(
 		m.requests,
@@ -92,6 +99,7 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 		m.cacheHits,
 		m.spilled,
 		m.lost,
+		m.depth,
 		circuitCollector{states: circuits},
 		// Memória, goroutines e GC do próprio processo: o básico para saber se o
 		// problema é o gateway, e não o provedor.
@@ -150,6 +158,24 @@ func (m *Metrics) UsageSpilled(n int) {
 		return
 	}
 	m.spilled.Add(float64(n))
+}
+
+// SetQueueDepth registra o tamanho de uma fila.
+func (m *Metrics) SetQueueDepth(queue string, n int) {
+	if m == nil {
+		return
+	}
+	m.depth.WithLabelValues(queue).Set(float64(n))
+}
+
+// ForgetQueueDepth apaga a série de uma fila que não pôde ser lida. Um gauge parado
+// no último valor diria "fila vazia" com o broker fora; sem a série, o painel mostra
+// "sem dados", que é a verdade.
+func (m *Metrics) ForgetQueueDepth(queue string) {
+	if m == nil {
+		return
+	}
+	m.depth.DeleteLabelValues(queue)
 }
 
 // UsageLost registra eventos perdidos.

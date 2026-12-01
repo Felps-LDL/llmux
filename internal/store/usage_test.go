@@ -230,3 +230,15 @@ func TestDrainUsageEntreReplicasPegaLinhasDiferentesSemEsperar(t *testing.T) {
 		t.Errorf("restaram %d na contingência, want 0", len(left))
 	}
 }
+
+func TestOutboxDepthContaAContingencia(t *testing.T) {
+	reset(t)
+	s := store.New(pool)
+	key := newKey(t)
+	if err := s.SpillUsage(t.Context(), []usage.Event{newEvent(key), newEvent(key)}); err != nil {
+		t.Fatalf("SpillUsage: %v", err)
+	}
+	if n, err := s.OutboxDepth(t.Context()); err != nil || n != 2 {
+		t.Errorf("OutboxDepth = (%d, %v), want 2", n, err)
+	}
+}
