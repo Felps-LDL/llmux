@@ -60,9 +60,6 @@ const (
 	// Prazo para alcançar o banco na subida: no compose, o healthcheck já garantiu
 	// que ele está pronto, então esperar mais só atrasaria um erro de configuração.
 	dbConnectTimeout = 10 * time.Second
-	// O mesmo limite da trava das migrations (store.Migrate): uma réplica pode
-	// esperar outra terminar de migrar.
-	migrateTimeout = 5 * time.Minute
 )
 
 type settings struct {
@@ -95,20 +92,6 @@ func loadSettings(getenv func(string) string) settings {
 	return s
 }
 
-// setupLogger troca o logger padrão do processo pelo JSON do gateway. É o padrão, e
-// não um logger passado de função em função, porque o request_id viaja no contexto:
-// qualquer camada chama slog.InfoContext e a linha sai com o id.
-func setupLogger(level string, w io.Writer) error {
-	var l slog.Level // o zero é Info
-	if level != "" {
-		if err := l.UnmarshalText([]byte(level)); err != nil {
-			return fmt.Errorf("LLMUX_LOG_LEVEL inválido (use debug, info, warn ou error): %w", err)
-		}
-	}
-	slog.SetDefault(telemetry.NewLogger(w, l))
-	return nil
-}
-
 // openRedis cria o cliente do rate limit. A variável ausente é erro de
 // configuração e impede a subida; o Redis fora do ar, não: o rate limit falha
 // aberto (ver api.Server.reserve), e subir sem ele é melhor que não subir.
@@ -130,35 +113,13 @@ func openRedis(redisURL string) (*redis.Client, error) {
 	return rdb, nil
 }
 
-// openStore conecta ao Postgres e aplica as migrations. Usa prazos próprios, e não
-// o ctx de run, que só significa "encerrar".
+// openStore abre o banco das chaves. Sem banco não há como verificar chaves, e um
+// gateway sem autenticação não deve subir por engano.
 func openStore(databaseURL string) (*pgxpool.Pool, error) {
-	// Sem banco não há como verificar chaves, e um gateway sem autenticação não
-	// deve subir por engano.
 	if databaseURL == "" {
 		return nil, fmt.Errorf("a variável %s é obrigatória", databaseURLEnv)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), dbConnectTimeout)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("configurando o banco: %w", err)
-	}
-	// pgxpool.New não conecta; sem o Ping, um banco fora do ar só apareceria no
-	// primeiro pedido.
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("conectando ao banco: %w", err)
-	}
-
-	migrateCtx, cancelMigrate := context.WithTimeout(context.Background(), migrateTimeout)
-	defer cancelMigrate()
-	if err := store.Migrate(migrateCtx, pool); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return pool, nil
+	return store.Open(databaseURL)
 }
 
 // buildRouter cria um cliente por provedor e monta as rotas da config. Falha para
@@ -261,7 +222,7 @@ func serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
 // argumentos sem o nome do programa.
 func run(ctx context.Context, args []string, getenv func(string) string, stdout io.Writer) error {
 	s := loadSettings(getenv)
-	if err := setupLogger(s.LogLevel, stdout); err != nil {
+	if err := telemetry.SetupLogger(s.LogLevel, stdout); err != nil {
 		return err
 	}
 	if len(args) > 0 && args[0] == "keys" {

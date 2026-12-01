@@ -96,6 +96,23 @@ custos e ids de chave. No compose, ela fica presa em `127.0.0.1`:
 curl localhost:2112/metrics | grep ^llm_
 ```
 
+### Uso e custo por chave
+
+Cada resposta atendida vira um evento de uso, publicado no RabbitMQ fora do caminho do
+pedido, e o worker o grava no Postgres. Com o broker fora do ar, os eventos vão para uma
+tabela de contingência e são publicados quando ele volta (ADR 0006). Quanto cada chave
+gastou num período:
+
+```
+docker compose -f deploy/docker-compose.yml exec postgres psql -U llmux -d llmux -c "
+  SELECT api_key_id, count(*) AS pedidos, sum(cost_picodollars) / 1e12 AS usd,
+         count(*) FILTER (WHERE cached) AS do_cache
+  FROM usage_events WHERE created_at >= date_trunc('month', now())
+  GROUP BY api_key_id"
+```
+
+A fila e a dead-letter aparecem em <http://localhost:15672> (`llmux`/`llmux`).
+
 ### Observabilidade
 
 O `make up` também sobe o Prometheus, o Jaeger e o Grafana, já configurados:

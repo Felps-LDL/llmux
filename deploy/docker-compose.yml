@@ -43,6 +43,22 @@ services:
       redis:
         condition: service_healthy
 
+  worker:
+    build:
+      context: ..
+    image: llmux-gateway:dev
+    entrypoint: ["/worker"]
+    environment:
+      LLMUX_DATABASE_URL: postgres://llmux:${POSTGRES_PASSWORD:-llmux}@postgres:5432/llmux?sslmode=disable
+      LLMUX_RABBITMQ_URL: amqp://llmux:${RABBITMQ_PASSWORD:-llmux}@rabbitmq:5672/
+    # Ao contrário do gateway, o worker depende dos dois: sem eles, não tem o que
+    # fazer. Com o broker caindo depois, ele se reconecta sozinho.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
   ollama:
     image: ollama/ollama:0.40.14
     volumes:

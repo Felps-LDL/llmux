@@ -13,6 +13,12 @@ import (
 	"github.com/Felps-LDL/llmux/internal/usage"
 )
 
+// handlerTimeout limita o processamento de uma mensagem. O handler recebe um contexto
+// que o desligamento não cancela: um SIGTERM abortaria o INSERT no meio, a mensagem
+// voltaria para a fila e seria processada de novo. Não haveria erro, pela idempotência,
+// mas seria trabalho jogado fora. O prazo cabe nos 30 s padrão de um container.
+const handlerTimeout = 10 * time.Second
+
 // Handler processa um evento. Um erro embrulhado com Permanent manda a mensagem para a
 // dead-letter; qualquer outro é tratado como temporário, e ela volta para a fila.
 type Handler func(ctx context.Context, e usage.Event) error
@@ -150,7 +156,9 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 		return
 	}
 
-	err := c.handler(ctx, e)
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handlerTimeout)
+	err := c.handler(hctx, e)
+	cancel()
 	switch {
 	case err == nil:
 		c.retry = 0
