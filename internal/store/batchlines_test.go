@@ -394,3 +394,37 @@ func TestLoteVencidoExpira(t *testing.T) {
 		}
 	})
 }
+
+// Verifica que a saída sai pelo índice de entrada, e nunca pela ordem de conclusão, e
+// que só o dono a lê.
+func TestSaidaNaOrdemDaEntrada(t *testing.T) {
+	reset(t)
+	s := store.New(pool)
+	key, other := newKey(t), newKey(t)
+	b := createBatch(t, key, 12)
+	for i := 11; i >= 0; i-- {
+		start(t, b, i)
+		r := done
+		if i == 5 {
+			r = store.LineResult{ErrorCode: "x", ErrorMessage: "y"}
+		}
+		closeLine(t, b, i, r)
+	}
+	lines, err := s.OutputLines(t.Context(), key, b, "completed")
+	if err != nil || len(lines) != 11 {
+		t.Fatalf("OutputLines = (%d, %v), want 11", len(lines), err)
+	}
+	want := []string{"c0", "c1", "c2", "c3", "c4", "c6", "c7", "c8", "c9", "c10", "c11"}
+	for i, l := range lines {
+		if l.CustomID != want[i] || string(l.Response) != string(done.Response) {
+			t.Errorf("linha %d = %+v, want %s", i, l, want[i])
+		}
+	}
+	failed, err := s.OutputLines(t.Context(), key, b, "failed")
+	if err != nil || len(failed) != 1 || failed[0].CustomID != "c5" || failed[0].ErrorCode != "x" || failed[0].ErrorMessage != "y" {
+		t.Errorf("falhas = (%+v, %v)", failed, err)
+	}
+	if got, err := s.OutputLines(t.Context(), other, b, "completed"); err != nil || len(got) != 0 {
+		t.Errorf("outra chave = (%d linhas, %v), want nenhuma", len(got), err)
+	}
+}

@@ -61,7 +61,7 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 	if err != nil {
 		return err
 	}
-	r, err := wiring.BuildRouter(cfg, getenv)
+	r, err := wiring.BuildRouter(cfg, cfg.Batch.AttemptTimeout, getenv)
 	if err != nil {
 		return err
 	}
@@ -115,7 +115,7 @@ func batchTimeout(cfg *config.Config) time.Duration {
 	for _, m := range cfg.Models {
 		routes = max(routes, len(m))
 	}
-	return time.Duration(routes)*cfg.AttemptTimeout + 10*time.Second
+	return time.Duration(routes)*cfg.Batch.AttemptTimeout + 10*time.Second
 }
 
 // serve roda work até o ctx ser cancelado, com as métricas no ar até o fim: é durante o

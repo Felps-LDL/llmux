@@ -171,7 +171,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	if err != nil {
 		return err
 	}
-	r, err := wiring.BuildRouter(cfg, getenv)
+	r, err := wiring.BuildRouter(cfg, cfg.AttemptTimeout, getenv)
 	if err != nil {
 		return err
 	}

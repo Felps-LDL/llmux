@@ -113,6 +113,18 @@ docker compose -f deploy/docker-compose.yml exec postgres psql -U llmux -d llmux
 
 A fila e a dead-letter aparecem em <http://localhost:15672> (`llmux`/`llmux`).
 
+### Lotes
+
+Com o SDK da OpenAI, trocando só a `base_url`. Toda linha precisa de `max_tokens`, e cada
+chave tem uma cota diária de linhas (ADR 0007):
+
+```python
+f = client.files.create(file=open("lote.jsonl", "rb"), purpose="batch")
+b = client.batches.create(input_file_id=f.id, endpoint="/v1/chat/completions", completion_window="24h")
+b = client.batches.retrieve(b.id)  # até b.status ser completed
+print(client.files.content(b.output_file_id).text)
+```
+
 ### Observabilidade
 
 O `make up` também sobe o Prometheus, o Jaeger e o Grafana, já configurados:

@@ -18,6 +18,9 @@ import (
 )
 
 type fakeBatches struct {
+	// batch não nil é o que GetBatch devolve ao dono, e lines as linhas por status.
+	batch   *store.Batch
+	lines   map[string][]store.OutputLine
 	created []store.NewBatch
 	failed  []string
 	err     error
@@ -30,6 +33,9 @@ func (f *fakeBatches) GetBatch(_ context.Context, keyID int64, id string) (store
 	if keyID != 7 || id != "batch_1" {
 		return store.Batch{}, store.ErrBatchNotFound
 	}
+	if f.batch != nil {
+		return *f.batch, f.err
+	}
 	return store.Batch{ID: id, Status: "in_progress", TotalLines: 5, CompletedLines: 3, FailedLines: 1}, f.err
 }
 
@@ -37,6 +43,10 @@ func (f *fakeBatches) CancelBatch(ctx context.Context, keyID int64, id string) (
 	b, err := f.GetBatch(ctx, keyID, id)
 	b.Status, b.CancellingAt = "cancelling", new(time.Unix(300, 0))
 	return b, err
+}
+
+func (f *fakeBatches) OutputLines(_ context.Context, _ int64, _, status string) ([]store.OutputLine, error) {
+	return f.lines[status], nil
 }
 
 func (f *fakeBatches) FailBatch(ctx context.Context, id string) error {
@@ -274,5 +284,76 @@ func TestConsultaECancelamentoDeLote(t *testing.T) {
 				t.Errorf("resposta = (%d, %s), want (%d, ...%s...)", rec.Code, rec.Body, tt.wantStatus, tt.want)
 			}
 		})
+	}
+}
+
+// Verifica os dois arquivos de saída, byte a byte: a resposta entra como foi gravada, a
+// falha vai para o arquivo de erros, e duas leituras são idênticas. Outra chave recebe
+// 404, e o tamanho dos metadados é o do conteúdo.
+func TestArquivosDeSaidaDoLote(t *testing.T) {
+	b := &fakeBatches{
+		batch: &store.Batch{ID: "batch_1", Status: "completed", TotalLines: 3, CompletedLines: 2, FailedLines: 1, CompletedAt: new(time.Unix(500, 0))},
+		lines: map[string][]store.OutputLine{
+			"completed": {{ID: "r0", CustomID: "z", Response: []byte(`{"z":1,"a":2}`)}, {ID: "r2", CustomID: "a", Response: []byte(`{}`)}},
+			"failed":    {{ID: "r1", CustomID: "m", ErrorCode: "provider_rejected", ErrorMessage: "recusou"}},
+		},
+	}
+	h := newBatchHandler(newFakeFiles(), b, 0)
+	rec := do(t, h, http.MethodGet, "/v1/batches/batch_1", testKey, nil, "")
+	if !strings.Contains(rec.Body.String(), `"output_file_id":"file-batch_output_1","error_file_id":"file-batch_error_1"`) {
+		t.Errorf("lote = %s", rec.Body)
+	}
+	for id, want := range map[string]string{
+		"file-batch_output_1": `{"id":"r0","custom_id":"z","response":{"status_code":200,"request_id":"r0","body":{"z":1,"a":2}},"error":null}
+{"id":"r2","custom_id":"a","response":{"status_code":200,"request_id":"r2","body":{}},"error":null}
+`,
+		"file-batch_error_1": `{"id":"r1","custom_id":"m","response":null,"error":{"code":"provider_rejected","message":"recusou"}}
+`,
+	} {
+		for range 2 {
+			if rec := do(t, h, http.MethodGet, "/v1/files/"+id+"/content", testKey, nil, ""); rec.Code != 200 || rec.Body.String() != want {
+				t.Errorf("%s = (%d, %s), want %s", id, rec.Code, rec.Body, want)
+			}
+		}
+		rec := do(t, h, http.MethodGet, "/v1/files/"+id, testKey, nil, "")
+		if !strings.Contains(rec.Body.String(), fmt.Sprintf(`"bytes":%d,"created_at":500`, len(want))) || !strings.Contains(rec.Body.String(), `"purpose":"batch_output"`) {
+			t.Errorf("metadados de %s = %s", id, rec.Body)
+		}
+		for _, path := range []string{"/v1/files/" + id, "/v1/files/" + id + "/content"} {
+			if rec := do(t, h, http.MethodGet, path, "llmux_outra", nil, ""); rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s pela outra chave = %d, want 404", path, rec.Code)
+			}
+		}
+	}
+}
+
+// Verifica quando a saída existe: só com o lote terminado, quando as linhas não mudam
+// mais. Antes disso, duas leituras do mesmo arquivo poderiam diferir.
+func TestSaidaSoExisteComOLoteTerminado(t *testing.T) {
+	at := new(time.Unix(1, 0))
+	tests := []struct {
+		batch               store.Batch
+		wantOutput, wantErr bool
+	}{
+		{store.Batch{Status: "in_progress", CompletedLines: 1, FailedLines: 1}, false, false},
+		{store.Batch{Status: "cancelling", CompletedLines: 1, FailedLines: 1}, false, false},
+		{store.Batch{Status: "failed", CompletedLines: 1, FailedLines: 1}, false, false},
+		{store.Batch{Status: "completed", CompletedLines: 1, CompletedAt: at}, true, false},
+		{store.Batch{Status: "completed", FailedLines: 1, CompletedAt: at}, false, true},
+		{store.Batch{Status: "cancelled", CompletedLines: 1, FailedLines: 1, CancelledAt: at}, true, true},
+		{store.Batch{Status: "expired", CompletedLines: 1, FailedLines: 1, ExpiredAt: at}, true, true},
+	}
+	for _, tt := range tests {
+		tt.batch.ID = "batch_1"
+		h := newBatchHandler(newFakeFiles(), &fakeBatches{batch: &tt.batch}, 0)
+		for id, want := range map[string]bool{"file-batch_output_1": tt.wantOutput, "file-batch_error_1": tt.wantErr} {
+			rec := do(t, h, http.MethodGet, "/v1/files/"+id+"/content", testKey, nil, "")
+			if (rec.Code == 200) != want || (!want && rec.Code != 404) {
+				t.Errorf("%s com %+v: status %d, want existir %v", id, tt.batch, rec.Code, want)
+			}
+			if rec := do(t, h, http.MethodGet, "/v1/batches/batch_1", testKey, nil, ""); strings.Contains(rec.Body.String(), id) != want {
+				t.Errorf("lote %s = %s, want citar %s: %v", tt.batch.Status, rec.Body, id, want)
+			}
+		}
 	}
 }

@@ -138,7 +138,11 @@ func writeUploadError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) getFile(w http.ResponseWriter, r *http.Request) {
-	f, err := s.files.GetFile(r.Context(), keyFrom(r.Context()).ID, chi.URLParam(r, "id"))
+	keyID, id := keyFrom(r.Context()).ID, chi.URLParam(r, "id")
+	f, _, ok, err := s.batchFile(r.Context(), keyID, id)
+	if !ok {
+		f, err = s.files.GetFile(r.Context(), keyID, id)
+	}
 	if err != nil {
 		writeFileError(w, r, err)
 		return
@@ -147,7 +151,11 @@ func (s *Server) getFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) fileContent(w http.ResponseWriter, r *http.Request) {
-	content, err := s.files.FileContent(r.Context(), keyFrom(r.Context()).ID, chi.URLParam(r, "id"))
+	keyID, id := keyFrom(r.Context()).ID, chi.URLParam(r, "id")
+	_, content, ok, err := s.batchFile(r.Context(), keyID, id)
+	if !ok {
+		content, err = s.files.FileContent(r.Context(), keyID, id)
+	}
 	if err != nil {
 		writeFileError(w, r, err)
 		return
@@ -160,7 +168,7 @@ func (s *Server) fileContent(w http.ResponseWriter, r *http.Request) {
 }
 
 func writeFileError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, store.ErrFileNotFound) {
+	if errors.Is(err, store.ErrFileNotFound) || errors.Is(err, store.ErrBatchNotFound) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "arquivo não encontrado")
 		return
 	}

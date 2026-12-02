@@ -64,11 +64,12 @@ existe; nenhum entra sem passar pela fase em andamento.
   nomeada no ADR 0007, decisão 4.
 - **Republicar lotes gravados e nunca publicados.** Um gateway que morre entre as duas
   etapas deixa o lote parado até expirar. Origem: ADR 0007.
-- **Fase 5: `terminationGracePeriodSeconds: 110` no deployment do worker.** A tentativa
-  (60 s com uma rota), mais 10 s, mais 30 s para gravar. Com o padrão de 30 s, o
+- **Fase 5: `terminationGracePeriodSeconds: 350` no deployment do worker.** A tentativa
+  (5 min com uma rota), mais 10 s, mais 30 s para gravar. Com o padrão de 30 s, o
   `SIGKILL` deixaria linhas sem fechar, que seriam pagas de novo. Origem: ADR 0007.
-- **Prazo de tentativa próprio para o lote.** Hoje é o do caminho online, e linhas
-  lentas gastam as 5 tentativas com timeout. Origem: ADR 0007.
+- **Espera por linha entre as tentativas de um lote.** Hoje a espera é de cada
+  consumidor, e a mensagem devolvida vai para outro: 5 tentativas cabem em poucos
+  segundos. Origem: ADR 0007.
 - **Guardar o `metadata` do lote.** Hoje é aceito e ignorado.
 - **Limite global por provedor, com prioridade para o tráfego online.** O lote não usa
   o balde por chave, mas ainda disputa o limite do próprio provedor com quem está

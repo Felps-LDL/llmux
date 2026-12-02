@@ -37,6 +37,7 @@ type BatchStore interface {
 	GetBatch(ctx context.Context, keyID int64, id string) (store.Batch, error)
 	CancelBatch(ctx context.Context, keyID int64, id string) (store.Batch, error)
 	FailBatch(ctx context.Context, id string) error
+	OutputLines(ctx context.Context, keyID int64, batchID, status string) ([]store.OutputLine, error)
 }
 
 // LinePublisher publica as linhas de um lote na fila.
@@ -69,6 +70,8 @@ type batchObject struct {
 	InputFileID      string      `json:"input_file_id"`
 	CompletionWindow string      `json:"completion_window"`
 	Status           string      `json:"status"`
+	OutputFileID     *string     `json:"output_file_id"`
+	ErrorFileID      *string     `json:"error_file_id"`
 	CreatedAt        int64       `json:"created_at"`
 	ExpiresAt        int64       `json:"expires_at"`
 	FailedAt         *int64      `json:"failed_at"`
@@ -80,7 +83,9 @@ type batchObject struct {
 }
 
 func toBatchObject(b store.Batch) batchObject {
+	output, errorFile := outputFileIDs(b)
 	return batchObject{
+		OutputFileID: output, ErrorFileID: errorFile,
 		ID: b.ID, Object: "batch", Endpoint: b.Endpoint, InputFileID: b.InputFileID,
 		CompletionWindow: b.CompletionWindow, Status: b.Status,
 		CreatedAt: b.CreatedAt.Unix(), ExpiresAt: b.ExpiresAt.Unix(),

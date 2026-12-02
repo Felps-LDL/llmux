@@ -56,10 +56,10 @@ services:
       - ./config.compose.json:/config.json:ro
     ports:
       - "127.0.0.1:2113:2113"
-    # O worker termina a linha em mãos: até 60 s da tentativa (uma rota), mais 10 s de
+    # O worker termina a linha em mãos: até 5 min da tentativa (uma rota), mais 10 s de
     # folga e 30 s para gravar. Um SIGKILL antes deixaria uma linha sem fechar, e a
     # chamada seria refeita e paga de novo.
-    stop_grace_period: 110s
+    stop_grace_period: 350s
     # Ao contrário do gateway, o worker depende dos dois: sem eles, não tem o que
     # fazer. Com o broker caindo depois, ele se reconecta sozinho.
     depends_on:

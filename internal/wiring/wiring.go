@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/propagation"
@@ -26,8 +27,9 @@ const (
 
 // BuildRouter cria um cliente por provedor e monta as rotas da config. Falha para
 // nome desconhecido ou chave ausente, porque um erro de configuração precisa
-// aparecer na subida, e não como um 502 em cada pedido.
-func BuildRouter(cfg *config.Config, getenv func(string) string) (*router.Router, error) {
+// aparecer na subida, e não como um 502 em cada pedido. attemptTimeout é separado da
+// config porque o caminho online e o lote têm prazos diferentes.
+func BuildRouter(cfg *config.Config, attemptTimeout time.Duration, getenv func(string) string) (*router.Router, error) {
 	providers := make(map[string]provider.Provider, len(cfg.Providers))
 	for name, p := range cfg.Providers {
 		switch name {
@@ -57,7 +59,7 @@ func BuildRouter(cfg *config.Config, getenv func(string) string) (*router.Router
 		}
 	}
 
-	return router.New(routes, cfg.AttemptTimeout, router.BreakerConfig{
+	return router.New(routes, attemptTimeout, router.BreakerConfig{
 		Threshold: cfg.BreakerThreshold,
 		Cooldown:  cfg.BreakerCooldown,
 	}), nil

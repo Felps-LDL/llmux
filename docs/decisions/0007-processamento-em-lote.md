@@ -154,6 +154,8 @@ Uma prioridade de verdade exigiria um limite global por provedor, e fica no back
 - **Os arquivos ficam no Postgres**, com limite de **10 MB e 1.000 linhas**. A OpenAI
   aceita 200 MB e 50.000 linhas, mas a carga deste projeto não justifica um object
   storage, que seria uma dependência nova.
+- **A saída são dois arquivos, e só existem com o lote terminado:** o das respondidas e o
+  das falhas. Antes disso as linhas mudam, e duas leituras poderiam diferir.
 - **O arquivo de saída não é gravado.** Ele é montado das linhas a cada leitura. Os
   resultados já estão no banco, e uma cópia teria que ser mantida em sincronia.
 - **A saída é determinística:** as linhas saem ordenadas pelo índice de entrada, e
@@ -205,6 +207,11 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
 6. duas leituras do arquivo de saída dão bytes idênticos;
 7. um lote acima da cota diária é recusado com `429`.
 
+**Cumprido** em `internal/acceptance/batch_test.go`, com o `openai-go`, o binário do worker
+morto com `SIGKILL` no meio de 4 chamadas, e só o servidor do Ollama falso. O
+`openai-go` é dependência só de teste; o SDK de Python num container foi descartado,
+porque exigiria um `pip install` da rede a cada CI.
+
 ## Consequências
 
 - **Dois caminhos até o provedor**, o online e o do lote, com o mesmo router.
@@ -216,10 +223,15 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
   cobrança dupla ser mensurável e de o cancelamento valer para as linhas já na fila.
 - **Um gateway que morre entre gravar o lote e publicar as linhas** deixa um lote em
   andamento sem mensagens, que conta na cota. Ele só termina ao expirar, em 24 h.
-- **O lote usa o mesmo `attempt_timeout` do caminho online.** Medido no compose, com o
-  Ollama na CPU: quatro linhas simultâneas disputam a máquina, e uma delas passou de
-  60 s três vezes, gastando 4 das 5 tentativas antes de ser atendida. Um lote tem 24 h e
-  não precisa de um prazo interativo.
+- **O lote tem um prazo de tentativa próprio, `batch.attempt_timeout`** (5 min). Com o do
+  caminho online, medido no compose com o Ollama na CPU, quatro linhas simultâneas
+  disputavam a máquina, e uma passou de 60 s três vezes, gastando 4 das 5 tentativas.
+  A config recusa um valor que, vezes as rotas, passe de 25 min: com 30, o RabbitMQ
+  tiraria a mensagem do worker no meio da chamada.
+- **A espera entre as tentativas é curta.** Ela é de cada consumidor, e a linha devolvida
+  costuma ir para outro: no teste de aceitação, as 5 couberam em 4 s. Numa queda do
+  provedor, o circuito aberto segura as linhas sem gastar tentativa; uma linha que
+  falha sozinha não tem essa proteção.
 - **O worker precisa de um período de graça maior que o padrão.** Ele termina a linha em
   mãos: o prazo da tentativa vezes as rotas, mais 10 s, mais 30 s para gravar. Um
   `SIGKILL` antes disso paga a chamada de novo.

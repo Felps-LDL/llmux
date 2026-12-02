@@ -43,7 +43,7 @@ func TestBuildRouterExigeChaveSoDeQuemUsa(t *testing.T) {
 				"attempt_timeout": "30s",
 				"breaker": {"threshold": 5, "cooldown": "1m"},
 	"rate_limit": {"requests_per_minute": 60, "tokens_per_minute": 100000},
-	"batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024},
+	"batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024, "attempt_timeout": "5m"},
 	"cache": {"ttl": "1h"},
 				"providers": {` + tt.providers + `},
 				"models": {"fast": [{"provider": "` + name + `", "model": "m"}]},
@@ -53,7 +53,7 @@ func TestBuildRouterExigeChaveSoDeQuemUsa(t *testing.T) {
 				t.Fatalf("config: %v", err)
 			}
 
-			_, err = BuildRouter(cfg, func(k string) string { return tt.env[k] })
+			_, err = BuildRouter(cfg, cfg.AttemptTimeout, func(k string) string { return tt.env[k] })
 			if gotErr := err != nil; gotErr != tt.wantErr {
 				t.Fatalf("erro = %v, want erro: %v", err, tt.wantErr)
 			}

@@ -131,18 +131,10 @@ func count(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int {
 	return n
 }
 
-// O critério de aceitação do ADR 0006, passo a passo e com as peças de verdade: o
-// handler HTTP da API, o emissor, o publicador, a contingência no Postgres, o
-// consumidor e o handler do worker. Só o provedor de LLM é falso.
-//
-// O que ele prova, que nenhum teste de peça prova sozinho: com o broker fora, nenhum
-// evento de uso se perde; quando ele volta, a contingência é drenada sem ninguém
-// mexer; e cada pedido vira exatamente uma linha de uso, mesmo com reentregas.
-func TestEventosDeUsoSobrevivemAoBrokerForaDoAr(t *testing.T) {
+// startInfra sobe os mesmos Postgres e RabbitMQ do compose.
+func startInfra(t *testing.T) (dsn, brokerURL string) {
+	t.Helper()
 	ctx := t.Context()
-	const requests = 60
-
-	// --- infraestrutura: os mesmos Postgres e RabbitMQ do compose ---
 	pg, err := postgres.Run(ctx, "postgres:18-alpine",
 		postgres.WithDatabase("llmux"), postgres.WithUsername("llmux"), postgres.WithPassword("llmux"),
 		postgres.BasicWaitStrategies())
@@ -156,14 +148,29 @@ func TestEventosDeUsoSobrevivemAoBrokerForaDoAr(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = testcontainers.TerminateContainer(rmq) })
 
-	dsn, err := pg.ConnectionString(ctx, "sslmode=disable")
+	dsn, err = pg.ConnectionString(ctx, "sslmode=disable")
 	if err != nil {
 		t.Fatalf("lendo o endereço do Postgres: %v", err)
 	}
-	brokerURL, err := rmq.AmqpURL(ctx)
+	brokerURL, err = rmq.AmqpURL(ctx)
 	if err != nil {
 		t.Fatalf("lendo o endereço do RabbitMQ: %v", err)
 	}
+	return dsn, brokerURL
+}
+
+// O critério de aceitação do ADR 0006, passo a passo e com as peças de verdade: o
+// handler HTTP da API, o emissor, o publicador, a contingência no Postgres, o
+// consumidor e o handler do worker. Só o provedor de LLM é falso.
+//
+// O que ele prova, que nenhum teste de peça prova sozinho: com o broker fora, nenhum
+// evento de uso se perde; quando ele volta, a contingência é drenada sem ninguém
+// mexer; e cada pedido vira exatamente uma linha de uso, mesmo com reentregas.
+func TestEventosDeUsoSobrevivemAoBrokerForaDoAr(t *testing.T) {
+	ctx := t.Context()
+	const requests = 60
+
+	dsn, brokerURL := startInfra(t)
 	parsed, err := url.Parse(brokerURL)
 	if err != nil {
 		t.Fatalf("lendo o endereço do RabbitMQ: %v", err)

@@ -251,3 +251,31 @@ func (s *Store) ExpireBatches(ctx context.Context) (int, error) {
 		n++
 	}
 }
+
+// OutputLine é uma linha fechada, como sai nos arquivos do lote.
+type OutputLine struct {
+	ID           string
+	CustomID     string
+	Response     []byte
+	ErrorCode    string
+	ErrorMessage string
+}
+
+// OutputLines devolve as linhas de um lote da chave keyID com o status pedido, completed
+// ou failed, na ordem do arquivo de entrada. Só faz sentido com o lote terminado: antes,
+// duas leituras podem diferir.
+func (s *Store) OutputLines(ctx context.Context, keyID int64, batchID, status string) ([]OutputLine, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT l.id, l.custom_id, l.response, COALESCE(l.error_code, ''), COALESCE(l.error_message, '')
+		FROM batch_lines l JOIN batches b ON b.id = l.batch_id
+		WHERE b.id = $1 AND b.api_key_id = $2 AND l.status = $3
+		ORDER BY l.line_index`, batchID, keyID, status)
+	if err != nil {
+		return nil, fmt.Errorf("store: lendo saída do lote: %w", err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowToStructByPos[OutputLine])
+	if err != nil {
+		return nil, fmt.Errorf("store: lendo saída do lote: %w", err)
+	}
+	return lines, nil
+}

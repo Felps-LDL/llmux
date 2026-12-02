@@ -65,7 +65,7 @@ func TestServe(t *testing.T) {
 }
 
 func TestPrazoDaLinhaCobreTodasAsRotas(t *testing.T) {
-	cfg := &config.Config{AttemptTimeout: time.Minute, Models: map[string][]config.Route{"a": make([]config.Route, 1), "b": make([]config.Route, 3)}}
+	cfg := &config.Config{AttemptTimeout: time.Second, Batch: config.Batch{AttemptTimeout: time.Minute}, Models: map[string][]config.Route{"a": make([]config.Route, 1), "b": make([]config.Route, 3)}}
 	if got := batchTimeout(cfg); got != 3*time.Minute+10*time.Second {
 		t.Errorf("prazo = %v, want 3m10s", got)
 	}

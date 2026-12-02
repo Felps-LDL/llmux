@@ -56,7 +56,7 @@ const testConfig = `{
 	"attempt_timeout": "30s",
 	"breaker": {"threshold": 5, "cooldown": "1m"},
 	"rate_limit": {"requests_per_minute": 60, "tokens_per_minute": 100000},
-	"batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024},
+	"batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024, "attempt_timeout": "5m"},
 	"cache": {"ttl": "1h"},
 	"models": {"fast": [{"provider": "ollama", "model": "m"}]},
 	"prices": [{"provider": "ollama", "model": "m", "input_per_million": 0, "output_per_million": 0}],
