@@ -44,12 +44,9 @@ type BatchOptions struct {
 	SaveRetry   time.Duration
 }
 
-// BatchHandler processa uma linha de lote.
-type BatchHandler func(ctx context.Context, m queue.BatchMessage) error
-
 // NewBatchHandler processa cada linha nas duas transações do ADR 0007: em execução
 // antes da chamada, e fechada com o resultado e o uso depois.
-func NewBatchHandler(o BatchOptions) BatchHandler {
+func NewBatchHandler(o BatchOptions) queue.BatchHandler {
 	return func(ctx context.Context, m queue.BatchMessage) error {
 		res, err := o.Store.StartLine(ctx, m.BatchID, m.Line)
 		if errors.Is(err, store.ErrBatchNotFound) {

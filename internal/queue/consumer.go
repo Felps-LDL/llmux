@@ -13,15 +13,18 @@ import (
 	"github.com/Felps-LDL/llmux/internal/usage"
 )
 
-// handlerTimeout limita o processamento de uma mensagem. O handler recebe um contexto
+// defaultHandlerTimeout limita o processamento de uma mensagem. O handler recebe um contexto
 // que o desligamento não cancela: um SIGTERM abortaria o INSERT no meio, a mensagem
 // voltaria para a fila e seria processada de novo. Não haveria erro, pela idempotência,
 // mas seria trabalho jogado fora. O prazo cabe nos 30 s padrão de um container.
-const handlerTimeout = 10 * time.Second
+const defaultHandlerTimeout = 10 * time.Second
 
 // Handler processa um evento. Um erro embrulhado com Permanent manda a mensagem para a
 // dead-letter; qualquer outro é tratado como temporário, e ela volta para a fila.
 type Handler func(ctx context.Context, e usage.Event) error
+
+// BatchHandler processa uma linha de lote, com os mesmos erros de Handler.
+type BatchHandler func(ctx context.Context, m BatchMessage) error
 
 type permanentError struct{ err error }
 
@@ -54,6 +57,8 @@ type ConsumerOptions struct {
 	// MaxReconnect.
 	MinReconnect time.Duration
 	MaxReconnect time.Duration
+	// HandlerTimeout é o prazo de cada mensagem; zero usa o padrão.
+	HandlerTimeout time.Duration
 }
 
 // DefaultConsumerOptions são os valores de produção.
@@ -67,17 +72,55 @@ func DefaultConsumerOptions() ConsumerOptions {
 	}
 }
 
-// Consumer consome a fila de uso com ack manual.
+// Consumer consome uma fila com ack manual, uma mensagem por vez.
 type Consumer struct {
 	url     string
-	handler Handler
+	queue   string
+	process func(ctx context.Context, body []byte) error
 	opts    ConsumerOptions
 	retry   time.Duration
 }
 
-// NewConsumer cria um Consumer.
+// NewConsumer cria um Consumer da fila de uso.
 func NewConsumer(url string, handler Handler, opts ConsumerOptions) *Consumer {
-	return &Consumer{url: url, handler: handler, opts: opts}
+	return newConsumer(url, UsageQueue, opts, func(ctx context.Context, body []byte) error {
+		var e usage.Event
+		if err := decode(body, &e, &e.Version, usage.EventVersion); err != nil {
+			return err
+		}
+		return handler(ctx, e)
+	})
+}
+
+// NewBatchConsumer cria um Consumer da fila de lotes.
+func NewBatchConsumer(url string, handler BatchHandler, opts ConsumerOptions) *Consumer {
+	return newConsumer(url, BatchQueue, opts, func(ctx context.Context, body []byte) error {
+		var m BatchMessage
+		if err := decode(body, &m, &m.Version, BatchMessageVersion); err != nil {
+			return err
+		}
+		return handler(ctx, m)
+	})
+}
+
+func newConsumer(url, queue string, opts ConsumerOptions, process func(context.Context, []byte) error) *Consumer {
+	if opts.HandlerTimeout == 0 {
+		opts.HandlerTimeout = defaultHandlerTimeout
+	}
+	return &Consumer{url: url, queue: queue, process: process, opts: opts}
+}
+
+// decode lê body em out e confere a versão. Um campo renomeado numa versão nova viraria
+// zero em silêncio, e zero tokens é um custo errado: melhor parar na dead-letter.
+// out é any porque é o que json.Unmarshal aceita.
+func decode(body []byte, out any, version *int, want int) error {
+	if err := json.Unmarshal(body, out); err != nil {
+		return Permanent(fmt.Errorf("corpo inválido: %w", err))
+	}
+	if *version != want {
+		return Permanent(fmt.Errorf("versão %d desconhecida", *version))
+	}
+	return nil
 }
 
 // Run consome até o ctx ser cancelado, reconectando depois de cada queda do broker.
@@ -122,7 +165,7 @@ func (c *Consumer) consume(ctx context.Context) (connected bool, err error) {
 		return false, fmt.Errorf("queue: limitando o prefetch: %w", err)
 	}
 	// autoAck false: a mensagem só sai da fila com o ack, depois de gravada.
-	deliveries, err := ch.Consume(UsageQueue, "", false, false, false, false, nil)
+	deliveries, err := ch.Consume(c.queue, "", false, false, false, false, nil)
 	if err != nil {
 		return false, fmt.Errorf("queue: consumindo: %w", err)
 	}
@@ -144,32 +187,20 @@ func (c *Consumer) consume(ctx context.Context) (connected bool, err error) {
 // falha temporária volta para a fila depois de uma espera, e a que derruba o worker é
 // pega pelo limite de entregas da fila (ver DeliveryLimit).
 func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
-	var e usage.Event
-	if err := json.Unmarshal(d.Body, &e); err != nil {
-		c.reject(ctx, d, fmt.Errorf("corpo inválido: %w", err))
-		return
-	}
-	// Um campo renomeado numa versão nova viraria zero em silêncio, e zero tokens é
-	// um custo errado: melhor parar na dead-letter que gravar errado.
-	if e.Version != usage.EventVersion {
-		c.reject(ctx, d, fmt.Errorf("versão %d desconhecida", e.Version))
-		return
-	}
-
-	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), handlerTimeout)
-	err := c.handler(hctx, e)
+	hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.opts.HandlerTimeout)
+	err := c.process(hctx, d.Body)
 	cancel()
 	switch {
 	case err == nil:
 		c.retry = 0
 		if err := d.Ack(false); err != nil {
-			slog.WarnContext(ctx, "confirmando mensagem", "error", err, "event_id", e.ID)
+			slog.WarnContext(ctx, "confirmando mensagem", "error", err, "message_id", d.MessageId)
 		}
 	case IsPermanent(err):
 		c.reject(ctx, d, err)
 	default:
 		c.retry = min(max(2*c.retry, c.opts.MinRetry), c.opts.MaxRetry)
-		slog.WarnContext(ctx, "falha temporária, devolvendo à fila", "error", err, "event_id", e.ID, "espera", c.retry)
+		slog.WarnContext(ctx, "falha temporária, devolvendo à fila", "error", err, "message_id", d.MessageId, "espera", c.retry)
 		// A mensagem fica segura (sem ack) durante a espera, e as outras do prefetch
 		// também esperam: com o Postgres fora, todas falhariam do mesmo jeito.
 		select {
@@ -179,7 +210,7 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 		// requeue true não conta no limite de entregas: uma queda do banco não manda
 		// eventos bons para a dead-letter.
 		if err := d.Nack(false, true); err != nil {
-			slog.WarnContext(ctx, "devolvendo mensagem", "error", err, "event_id", e.ID)
+			slog.WarnContext(ctx, "devolvendo mensagem", "error", err, "message_id", d.MessageId)
 		}
 	}
 }

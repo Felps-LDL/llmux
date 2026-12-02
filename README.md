@@ -190,7 +190,7 @@ Variáveis de ambiente:
 | `LLMUX_REDIS_URL` | — | obrigatória; o Redis do rate limit (`make run` usa o do compose) |
 | `LLMUX_RABBITMQ_URL` | — | obrigatória; o broker dos eventos de uso. Fora do ar, os eventos vão para a contingência no Postgres (ADR 0006) |
 | `LLMUX_LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |
-| `LLMUX_METRICS_ADDR` | `:2112` | endereço do `/metrics` do Prometheus, separado da API |
+| `LLMUX_METRICS_ADDR` | `:2112` (worker: `:2113`) | endereço do `/metrics` do Prometheus, separado da API |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | coletor OTLP/HTTP dos traces; sem ela, o tracing fica desligado |
 | `OTEL_SERVICE_NAME` | `llmux-gateway` | nome do serviço nos traces |
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | amostragem, pelas variáveis padrão do OpenTelemetry |

@@ -89,7 +89,9 @@ As regras de cada linha:
 O rate limit por chave (ADR 0004) protege o cliente que está esperando. Um lote de mil
 linhas esgotaria o limite por minuto da chave e derrubaria o tráfego online do mesmo
 cliente. O freio do lote é o **prefetch da fila de lote**: 4 chamadas simultâneas por
-worker. Ele limita quanto o lote ocupa de cada provedor.
+worker. Ele limita quanto o lote ocupa de cada provedor. São quatro consumidores com
+prefetch 1: o consumidor processa uma mensagem por vez, e um só com prefetch 4 faria uma
+chamada e prenderia três.
 
 **O prefetch controla a vazão, e não o total.** Sem outro teto, o lote seria o único
 caminho em que uma chave gasta sem limite: nada impediria cem lotes de mil linhas.
@@ -171,7 +173,9 @@ Uma prioridade de verdade exigiria um limite global por provedor, e fica no back
   mesma transação, e trava o lote: sem a trava, o cancelamento poderia não
   ver uma linha que está começando e dar o lote por cancelado com ela em execução. Se o lote foi cancelado, nenhuma linha muda, e o worker dá o ack sem
   chamar o provedor. O lote passa a `cancelled` quando as linhas em andamento terminam. Uma
-  linha órfã, de um worker morto, é fechada quando a mensagem dela volta.
+  linha órfã, de um worker morto, é fechada quando a mensagem dela volta. As que não
+  começaram fecham com `batch_cancelled` quando o lote termina, para toda linha sem
+  resposta estar na saída.
 - **Cada lote pertence a uma chave.** Outra chave recebe `404`, e não `403`: um `403`
   confirmaria que o id existe.
 - **Só `/v1/chat/completions` sem streaming** é aceito como `endpoint`.
@@ -212,5 +216,12 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
   cobrança dupla ser mensurável e de o cancelamento valer para as linhas já na fila.
 - **Um gateway que morre entre gravar o lote e publicar as linhas** deixa um lote em
   andamento sem mensagens, que conta na cota. Ele só termina ao expirar, em 24 h.
+- **O lote usa o mesmo `attempt_timeout` do caminho online.** Medido no compose, com o
+  Ollama na CPU: quatro linhas simultâneas disputam a máquina, e uma delas passou de
+  60 s três vezes, gastando 4 das 5 tentativas antes de ser atendida. Um lote tem 24 h e
+  não precisa de um prazo interativo.
+- **O worker precisa de um período de graça maior que o padrão.** Ele termina a linha em
+  mãos: o prazo da tentativa vezes as rotas, mais 10 s, mais 30 s para gravar. Um
+  `SIGKILL` antes disso paga a chamada de novo.
 - **Uma fila nova, `llmux.batch`**, com a mesma topologia da fila de uso: quorum,
   dead-letter e limite de entregas. Ela entra no `llm_queue_depth`.

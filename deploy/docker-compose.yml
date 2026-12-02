@@ -51,9 +51,21 @@ services:
     environment:
       LLMUX_DATABASE_URL: postgres://llmux:${POSTGRES_PASSWORD:-llmux}@postgres:5432/llmux?sslmode=disable
       LLMUX_RABBITMQ_URL: amqp://llmux:${RABBITMQ_PASSWORD:-llmux}@rabbitmq:5672/
+      LLMUX_CONFIG: /config.json
+    volumes:
+      - ./config.compose.json:/config.json:ro
+    ports:
+      - "127.0.0.1:2113:2113"
+    # O worker termina a linha em mãos: até 60 s da tentativa (uma rota), mais 10 s de
+    # folga e 30 s para gravar. Um SIGKILL antes deixaria uma linha sem fechar, e a
+    # chamada seria refeita e paga de novo.
+    stop_grace_period: 110s
     # Ao contrário do gateway, o worker depende dos dois: sem eles, não tem o que
     # fazer. Com o broker caindo depois, ele se reconecta sozinho.
     depends_on:
+      # Sem o modelo, as linhas dos lotes fechariam com erro.
+      ollama-pull:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       rabbitmq:

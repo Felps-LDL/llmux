@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	amqp "github.com/rabbitmq/amqp091-go"
+
 	"github.com/Felps-LDL/llmux/internal/queue"
 )
 
@@ -88,4 +90,48 @@ func TestPublishLinesNaoEsperaAVezAlemDoPrazo(t *testing.T) {
 	}
 	_ = ln.Close()
 	<-first
+}
+
+// Verifica que o consumidor de lote lê a própria fila, com o prazo configurado, e que
+// as três regras valem para ela: a inválida vai para a dead-letter dos lotes.
+func TestConsumidorDeLote(t *testing.T) {
+	ch := channel(t)
+	p := queue.NewBatchPublisher(brokerURL)
+	defer func() { _ = p.Close() }()
+	if err := p.PublishLines(t.Context(), "batch_1", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := ch.PublishWithContext(t.Context(), queue.BatchExchange, "", false, false, amqp.Publishing{Body: []byte(`{"v":99}`)}); err != nil {
+		t.Fatal(err)
+	}
+	publishEvent(t, ch, newEvent())
+
+	var mu sync.Mutex
+	seen := map[int]bool{}
+	opts := fastOptions()
+	opts.HandlerTimeout = time.Hour
+	ctx, cancel := context.WithCancel(t.Context())
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_ = queue.NewBatchConsumer(brokerURL, func(ctx context.Context, m queue.BatchMessage) error {
+			if d, ok := ctx.Deadline(); !ok || time.Until(d) < time.Minute {
+				t.Error("o prazo configurado não chegou ao handler")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			seen[m.Line] = m.BatchID == "batch_1"
+			return nil
+		}, opts).Run(ctx)
+	}()
+	waitFor(t, "a inválida na dead-letter dos lotes", func() bool { return ready(t, ch, queue.BatchDeadLetterQueue) == 1 })
+	cancel()
+	<-stopped
+	if len(seen) != 3 || !seen[0] || !seen[1] || !seen[2] {
+		t.Errorf("linhas = %v, want 0, 1 e 2 de batch_1", seen)
+	}
+	assertEmpty(t, ch, queue.BatchQueue, "todas tiveram ack")
+	if n := ready(t, ch, queue.UsageQueue); n != 1 {
+		t.Errorf("fila de uso = %d, want 1 intocada", n)
+	}
 }

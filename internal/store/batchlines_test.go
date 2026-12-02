@@ -260,12 +260,16 @@ func TestCancelamentoEsperaSoAsLinhasEmExecucao(t *testing.T) {
 			if res := start(t, b, 1); res.Line != nil || res.Unclosed {
 				t.Errorf("linha pendente de um lote cancelado = %+v, want nada a fazer", res)
 			}
-			if l := lineOf(t, b, 1); l.attempts != 0 {
+			// Continua pendente enquanto o lote espera pela que está em execução.
+			if l := lineOf(t, b, 1); l.attempts != 0 || l.status != "pending" {
 				t.Errorf("linha pulada = %+v", l)
 			}
 			finish(b)
 			if got := statusOf(t, b); got != "cancelled" {
 				t.Errorf("lote = %s, want cancelled", got)
+			}
+			if l := lineOf(t, b, 1); l.status != "failed" || l.code != "batch_cancelled" || l.unclosed != 0 {
+				t.Errorf("linha que não começou = %+v, want failed batch_cancelled sem rastro", l)
 			}
 		})
 	}

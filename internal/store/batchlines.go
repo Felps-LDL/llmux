@@ -172,8 +172,17 @@ func (s *Store) ReleaseLine(ctx context.Context, batchID string, index, attempt 
 }
 
 // finishBatch encerra um lote travado que não tem mais o que esperar: um em andamento,
-// nenhuma linha aberta; um em cancelamento, nenhuma em execução.
+// nenhuma linha aberta; um em cancelamento, nenhuma em execução. As que um cancelamento
+// deixou sem começar fecham com erro, para toda linha sem resposta estar na saída.
 func finishBatch(ctx context.Context, tx pgx.Tx, id string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE batch_lines SET status = 'failed', error_code = 'batch_cancelled',
+			error_message = 'o lote foi cancelado antes de a linha começar'
+		WHERE batch_id = $1 AND status = 'pending'
+		  AND EXISTS (SELECT 1 FROM batches WHERE id = $1 AND status = 'cancelling')
+		  AND NOT EXISTS (SELECT 1 FROM batch_lines WHERE batch_id = $1 AND status = 'running')`, id); err != nil {
+		return fmt.Errorf("store: fechando linhas canceladas: %w", err)
+	}
 	_, err := tx.Exec(ctx, `
 		UPDATE batches SET
 			status       = CASE status WHEN 'cancelling' THEN 'cancelled' ELSE 'completed' END,
