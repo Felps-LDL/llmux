@@ -62,9 +62,27 @@ isso, um worker que morre entre a chamada e o commit não deixa sinal nenhum. Po
 Uma linha que o worker encontra já em `running` teve uma tentativa que chamou, ou pode
 ter chamado, o provedor sem fechar. Ela incrementa
 `llm_batch_possible_double_charges_total`, no mesmo espírito do contador de eventos
-perdidos do ADR 0006. O registro também fica na tabela: uma linha com `attempts > 1`
-é uma cobrança possivelmente duplicada, consultável depois de o contador zerar num
-restart.
+perdidos do ADR 0006, e a coluna `unclosed_attempts`, que sobrevive a um restart.
+
+*Correção feita no componente 3:* a primeira versão usava `attempts > 1` como o
+registro na tabela. Não serve: uma linha que recebeu um `503` e foi devolvida também
+tem outra tentativa, e ali a falha é conhecida.
+
+Um timeout também pode ter sido cobrado pelo provedor e **não** entra nesse contador: a
+falha é conhecida, mas a cobrança não. Vale para o caminho online também.
+
+As regras de cada linha:
+
+- **Só uma falha do provedor (indisponível ou sem responder) gasta tentativa**, até 5.
+  Um `429` ou um circuito aberto devolve a linha sem contar: uma queda do provedor não
+  pode falhar um lote que tem 24 h. Uma recusa fecha a linha na hora.
+- **Depois da chamada, a gravação insiste no lugar**, em vez de devolver a mensagem à
+  fila, que faria a chamada de novo.
+- **Toda chamada com resultado tem o custo gravado**, com um id de uso por tentativa. Se
+  duas tentativas da mesma linha respondem, a primeira a fechar dá o resultado, e as
+  duas dão custo.
+- **Toda operação trava o lote** (`FOR NO KEY UPDATE`) antes das linhas. É o que faz o
+  último fechamento encerrar o lote e o cancelamento enxergar as linhas em execução.
 
 ### 4. Lote não passa pelo rate limit do caminho online
 
@@ -145,14 +163,15 @@ Uma prioridade de verdade exigiria um limite global por provedor, e fica no back
   lote fica `failed`. Aqui não tem contingência: o cliente está esperando a resposta e
   pode repetir, ao contrário do evento de uso, que não tinha ninguém para repetir.
 - **`completion_window` só aceita `"24h"`**, como a OpenAI. Uma linha que não termina
-  até `expires_at` vira `expired`.
+  até `expires_at` fecha com `batch_expired`, inclusive as em execução: o resultado que
+  chegasse depois mudaria a saída de um lote terminado. O custo dele ainda é gravado.
 - **Cancelar** marca o lote como `cancelling`. Com uma mensagem por linha, as mensagens
   já enfileiradas continuam lá, e processá-las mesmo assim gastaria dinheiro num lote
   cancelado. **A passagem para `running` da decisão 3 confere o estado do lote**, na
-  mesma transação, e o trava com `FOR SHARE`: sem a trava, o cancelamento poderia não
+  mesma transação, e trava o lote: sem a trava, o cancelamento poderia não
   ver uma linha que está começando e dar o lote por cancelado com ela em execução. Se o lote foi cancelado, nenhuma linha muda, e o worker dá o ack sem
-  chamar o provedor. O lote passa a `cancelled` quando as linhas em andamento terminam. A
-  escolha final é do componente 3.
+  chamar o provedor. O lote passa a `cancelled` quando as linhas em andamento terminam. Uma
+  linha órfã, de um worker morto, é fechada quando a mensagem dela volta.
 - **Cada lote pertence a uma chave.** Outra chave recebe `404`, e não `403`: um `403`
   confirmaria que o id existe.
 - **Só `/v1/chat/completions` sem streaming** é aceito como `endpoint`.
@@ -188,7 +207,7 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
 - **O worker deixa de ser só um gravador** e passa a precisar das chaves dos provedores.
   Na Fase 5, isso afeta os segredos do deployment dele.
 - **Uma cobrança dupla possível por queda de worker**, medida pelo contador e pelas
-  linhas com `attempts > 1`.
+  linhas com `unclosed_attempts > 0`.
 - **Duas escritas por linha**, a de `running` e a de fechamento. É o preço de a
   cobrança dupla ser mensurável e de o cancelamento valer para as linhas já na fila.
 - **Um gateway que morre entre gravar o lote e publicar as linhas** deixa um lote em

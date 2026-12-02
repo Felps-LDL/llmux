@@ -22,7 +22,17 @@ var ErrInvalidUsage = errors.New("store: evento de uso inválido")
 // mesma mensagem de novo depois de gravar e morrer antes do ack. O ON CONFLICT
 // absorve a repetição, e o false deixa o worker contá-la.
 func (s *Store) RecordUsage(ctx context.Context, e usage.Event) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
+	return insertUsage(ctx, s.pool, e)
+}
+
+// execer é o pool ou uma transação: o uso de um lote é gravado na mesma transação que
+// o resultado da linha.
+type execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+func insertUsage(ctx context.Context, db execer, e usage.Event) (bool, error) {
+	tag, err := db.Exec(ctx, `
 		INSERT INTO usage_events (event_id, created_at, request_id, api_key_id, logical_model,
 			provider, model, prompt_tokens, completion_tokens, cost_picodollars, cached)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)

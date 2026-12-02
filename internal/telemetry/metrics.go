@@ -32,6 +32,7 @@ type Metrics struct {
 	spilled   prometheus.Counter
 	lost      prometheus.Counter
 	depth     *prometheus.GaugeVec
+	double    prometheus.Counter
 }
 
 // NewMetrics cria as métricas num registro próprio, e não no global do pacote: dois
@@ -83,6 +84,10 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 			Name: "llm_usage_events_lost_total",
 			Help: "Eventos de uso perdidos: nem o broker nem a contingência os receberam.",
 		}),
+		double: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "llm_batch_possible_double_charges_total",
+			Help: "Linhas de lote encontradas em execução sem fechar: a chamada pode ter sido cobrada sem registro.",
+		}),
 		// Cada réplica do gateway informa o mesmo número: uma consulta precisa de max,
 		// e não de sum, senão três réplicas triplicariam a fila.
 		depth: prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -100,6 +105,7 @@ func NewMetrics(circuits func() map[string]int) *Metrics {
 		m.spilled,
 		m.lost,
 		m.depth,
+		m.double,
 		circuitCollector{states: circuits},
 		// Memória, goroutines e GC do próprio processo: o básico para saber se o
 		// problema é o gateway, e não o provedor.
@@ -158,6 +164,14 @@ func (m *Metrics) UsageSpilled(n int) {
 		return
 	}
 	m.spilled.Add(float64(n))
+}
+
+// PossibleDoubleCharge registra uma linha de lote encontrada em execução.
+func (m *Metrics) PossibleDoubleCharge() {
+	if m == nil {
+		return
+	}
+	m.double.Inc()
 }
 
 // SetQueueDepth registra o tamanho de uma fila.

@@ -254,11 +254,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeCompletion escreve uma resposta no formato da OpenAI. É a mesma para uma
-// resposta do provedor e para um acerto do cache: duas cópias divergiriam.
 func writeCompletion(w http.ResponseWriter, model string, resp provider.ChatResponse) {
+	writeJSON(w, http.StatusOK, newCompletion(model, resp))
+}
+
+// newCompletion monta uma resposta no formato da OpenAI. É a mesma para uma resposta
+// do provedor, um acerto do cache e uma linha de lote: cópias divergiriam.
+func newCompletion(model string, resp provider.ChatResponse) chatResponse {
 	u := resp.Usage
-	writeJSON(w, http.StatusOK, chatResponse{
+	return chatResponse{
 		ID:      "chatcmpl-" + rand.Text(),
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
@@ -274,7 +278,7 @@ func writeCompletion(w http.ResponseWriter, model string, resp provider.ChatResp
 			CompletionTokens: u.CompletionTokens,
 			TotalTokens:      u.PromptTokens + u.CompletionTokens,
 		},
-	})
+	}
 }
 
 // recordUsage põe o custo no cabeçalho de custo (no streaming, ele vai como trailer,

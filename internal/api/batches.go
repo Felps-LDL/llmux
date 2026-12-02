@@ -13,6 +13,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/Felps-LDL/llmux/internal/provider"
+	"github.com/Felps-LDL/llmux/internal/router"
 	"github.com/Felps-LDL/llmux/internal/store"
 )
 
@@ -72,6 +74,8 @@ type batchObject struct {
 	FailedAt         *int64      `json:"failed_at"`
 	CancellingAt     *int64      `json:"cancelling_at"`
 	CancelledAt      *int64      `json:"cancelled_at"`
+	CompletedAt      *int64      `json:"completed_at"`
+	ExpiredAt        *int64      `json:"expired_at"`
 	RequestCounts    batchCounts `json:"request_counts"`
 }
 
@@ -81,6 +85,7 @@ func toBatchObject(b store.Batch) batchObject {
 		CompletionWindow: b.CompletionWindow, Status: b.Status,
 		CreatedAt: b.CreatedAt.Unix(), ExpiresAt: b.ExpiresAt.Unix(),
 		FailedAt: unixOrNil(b.FailedAt), CancellingAt: unixOrNil(b.CancellingAt), CancelledAt: unixOrNil(b.CancelledAt),
+		CompletedAt: unixOrNil(b.CompletedAt), ExpiredAt: unixOrNil(b.ExpiredAt),
 		RequestCounts: batchCounts{Total: b.TotalLines, Completed: b.CompletedLines, Failed: b.FailedLines},
 	}
 }
@@ -273,4 +278,35 @@ func parseBatchLine(raw []byte, endpoint string, maxTokens int) (store.BatchLine
 		return store.BatchLine{}, fmt.Errorf("max_tokens %d passa do limite da chave por linha, %d", req.MaxTokens, maxTokens)
 	}
 	return store.BatchLine{CustomID: in.CustomID, Body: in.Body}, nil
+}
+
+// ParseChat lê o corpo de um pedido de chat pelas regras do caminho online. O worker o
+// usa nas linhas dos lotes, para o que foi validado na criação ser o que é enviado.
+func ParseChat(body []byte) (model string, req provider.ChatRequest, err error) {
+	var in chatRequest
+	if err := json.Unmarshal(body, &in); err != nil {
+		return "", provider.ChatRequest{}, errors.New("body não é um pedido de chat válido")
+	}
+	req, err = toProviderRequest(in)
+	return in.Model, req, err
+}
+
+// CompletionBody é o corpo de uma resposta de chat, o mesmo do caminho online.
+func CompletionBody(model string, resp provider.ChatResponse) ([]byte, error) {
+	return json.Marshal(newCompletion(model, resp))
+}
+
+// BatchError traduz o erro do router para o código e a mensagem de uma linha, com o
+// mesmo cuidado de writeRouterError: o detalhe do provedor não vai ao cliente.
+func BatchError(err error) (code, message string) {
+	switch {
+	case errors.Is(err, router.ErrUnknownModel):
+		return "model_not_found", "o modelo não existe"
+	case errors.Is(err, provider.ErrUnavailable):
+		return "provider_unavailable", "provedores indisponíveis"
+	case errors.Is(err, provider.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
+		return "provider_timeout", "tempo esgotado ao chamar os provedores"
+	default:
+		return "provider_rejected", "o provedor recusou o pedido"
+	}
 }

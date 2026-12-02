@@ -57,8 +57,8 @@ type Batch struct {
 	CreatedAt        time.Time
 	ExpiresAt        time.Time
 	// Nil até o lote passar por cada estado.
-	FailedAt, CancellingAt, CancelledAt *time.Time
-	CompletedLines, FailedLines         int
+	FailedAt, CancellingAt, CancelledAt, CompletedAt, ExpiredAt *time.Time
+	CompletedLines, FailedLines                                 int
 }
 
 // CreateBatch confere a cota diária e grava o lote com as linhas, ou nada. Acima da
@@ -142,12 +142,12 @@ func (s *Store) GetBatch(ctx context.Context, keyID int64, id string) (Batch, er
 	// Um comando só: o estado e as contagens vêm da mesma visão do banco.
 	err := s.pool.QueryRow(ctx, `
 		SELECT b.input_file_id, b.endpoint, b.completion_window, b.status, b.total_lines,
-		       b.created_at, b.expires_at, b.failed_at, b.cancelling_at, b.cancelled_at,
+		       b.created_at, b.expires_at, b.failed_at, b.cancelling_at, b.cancelled_at, b.completed_at, b.expired_at,
 		       (SELECT count(*) FROM batch_lines l WHERE l.batch_id = b.id AND l.status = 'completed'),
 		       (SELECT count(*) FROM batch_lines l WHERE l.batch_id = b.id AND l.status = 'failed')
 		FROM batches b WHERE b.id = $1 AND b.api_key_id = $2`, id, keyID,
 	).Scan(&b.InputFileID, &b.Endpoint, &b.CompletionWindow, &b.Status, &b.TotalLines,
-		&b.CreatedAt, &b.ExpiresAt, &b.FailedAt, &b.CancellingAt, &b.CancelledAt,
+		&b.CreatedAt, &b.ExpiresAt, &b.FailedAt, &b.CancellingAt, &b.CancelledAt, &b.CompletedAt, &b.ExpiredAt,
 		&b.CompletedLines, &b.FailedLines)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Batch{}, ErrBatchNotFound
@@ -183,16 +183,9 @@ func (s *Store) CancelBatch(ctx context.Context, keyID int64, id string) (Batch,
 		if tag.RowsAffected() == 0 {
 			return nil
 		}
-		// Um comando separado, depois de travar o lote: o worker também o trava para
-		// pôr uma linha em execução (ADR 0007), então toda linha que começou antes
-		// já está visível aqui, e nenhuma começa depois.
-		if _, err := tx.Exec(ctx, `
-			UPDATE batches SET status = 'cancelled', cancelled_at = now()
-			WHERE id = $1 AND NOT EXISTS (
-				SELECT 1 FROM batch_lines WHERE batch_id = $1 AND status = 'running')`, id); err != nil {
-			return fmt.Errorf("store: cancelando lote: %w", err)
-		}
-		return nil
+		// Depois do UPDATE, que trava o lote: toda linha que começou antes já está
+		// visível aqui, e nenhuma começa depois.
+		return finishBatch(ctx, tx, id)
 	})
 	if err != nil {
 		return Batch{}, err
