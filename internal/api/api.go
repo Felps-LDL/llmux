@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Felps-LDL/llmux/internal/cache"
 	"github.com/Felps-LDL/llmux/internal/provider"
@@ -39,6 +40,7 @@ type Server struct {
 	cache         ResponseCache
 	metrics       *telemetry.Metrics
 	usage         UsageSink
+	files         FileStore
 }
 
 // Options são as dependências do Server. Uma struct, e não argumentos, porque
@@ -57,11 +59,13 @@ type Options struct {
 	Metrics *telemetry.Metrics
 	// Usage nil não registra o uso.
 	Usage UsageSink
+	// Files nil desliga as rotas de arquivos.
+	Files FileStore
 }
 
 // New cria um Server.
 func New(o Options) *Server {
-	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage}
+	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files}
 }
 
 // Handler devolve o http.Handler com as rotas da API.
@@ -73,8 +77,13 @@ func (s *Server) Handler() http.Handler {
 	// Num grupo, para toda rota nova sob /v1 nascer protegida, em vez de depender
 	// de alguém lembrar do middleware.
 	r.Group(func(r chi.Router) {
-		r.Use(s.authenticate)
+		r.Use(nameSpan, s.authenticate)
 		r.Post(chatPath, s.chatCompletions)
+		if s.files != nil {
+			r.Post("/v1/files", s.uploadFile)
+			r.Get("/v1/files/{id}", s.getFile)
+			r.Get("/v1/files/{id}/content", s.fileContent)
+		}
 	})
 	// Por fora de tudo, para o id, o access log e a autenticação ficarem dentro do
 	// trace. O traceparent de quem chama é lido aqui.
@@ -83,13 +92,23 @@ func (s *Server) Handler() http.Handler {
 
 const chatPath = "/v1/chat/completions"
 
-// spanName dá nome ao span do pedido. As ferramentas de trace agrupam por nome, e o
-// caminho cru criaria um nome por URL inventada: só as rotas conhecidas dão nome.
+// spanName dá o nome inicial ao span do pedido. As ferramentas de trace agrupam por
+// nome, e o caminho cru criaria um nome por URL inventada (/v1/files/file-abc...).
+// Quando o chi encontra a rota, nameSpan troca este nome pelo padrão dela.
 func spanName(_ string, r *http.Request) string {
-	if r.URL.Path == chatPath {
-		return r.Method + " " + chatPath
-	}
 	return r.Method + " rota desconhecida"
+}
+
+// nameSpan renomeia o span com o padrão da rota (GET /v1/files/{id}), e não com uma
+// lista mantida à mão: uma rota nova já nasce com o nome certo. Renomeia depois do
+// handler, quando o chi já montou o padrão inteiro.
+func nameSpan(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if pattern := chi.RouteContext(r.Context()).RoutePattern(); pattern != "" {
+			trace.SpanFromContext(r.Context()).SetName(r.Method + " " + pattern)
+		}
+	})
 }
 
 type chatMessage struct {

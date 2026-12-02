@@ -327,6 +327,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		Cache:   cache.New(rdb, cfg.CacheTTL),
 		Metrics: metrics,
 		Usage:   usageEmitter,
+		Files:   store.New(pool),
 	}).Handler()
 
 	return serveAll(ctx, []listener{{ln, handler}, {mln, metrics.Handler()}})
