@@ -57,6 +57,18 @@ existe; nenhum entra sem passar pela fase em andamento.
   dá para juntar um lote e dar ack em todas depois de um `INSERT` só. Só vale medir
   quando a fila não esvaziar com algumas réplicas. Origem: Fase 4.
 
+## Lotes
+
+- **Orçamento diário de lote por tokens, além do de linhas.** O teto de linhas limita
+  o número de chamadas, e não o tamanho de cada uma: uma linha sem `max_tokens` pode
+  gerar até o máximo do modelo. Lacuna nomeada no ADR 0007, decisão 4.
+- **Limite global por provedor, com prioridade para o tráfego online.** O lote não usa
+  o balde por chave, mas ainda disputa o limite do próprio provedor com quem está
+  esperando uma resposta. Origem: ADR 0007.
+- **Listar e apagar arquivos (`GET /v1/files`, `DELETE /v1/files/{id}`) e uma retenção
+  para arquivos e lotes.** Hoje o conteúdo fica no Postgres para sempre. Origem:
+  ADR 0007.
+
 ## CI
 
 - **`actionlint` no CI.** Hoje um erro no `ci.yml` só aparece quando o
