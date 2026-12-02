@@ -2,6 +2,7 @@
   "attempt_timeout": "60s",
   "breaker": {"threshold": 5, "cooldown": "30s"},
   "rate_limit": {"requests_per_minute": 60, "tokens_per_minute": 100000},
+  "batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024},
   "cache": {"ttl": "1h"},
   "providers": {
     "ollama": {"base_url": "http://localhost:11434"}

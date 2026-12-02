@@ -28,12 +28,19 @@ type RateLimit struct {
 	TokensPerMinute   int `json:"tokens_per_minute"`
 }
 
+// Batch são os limites de lote das chaves que não têm limites próprios (ADR 0007).
+type Batch struct {
+	LinesPerDay      int `json:"lines_per_day"`
+	MaxTokensPerLine int `json:"max_tokens_per_line"`
+}
+
 // Config é a configuração já validada.
 type Config struct {
 	AttemptTimeout   time.Duration
 	BreakerThreshold int
 	BreakerCooldown  time.Duration
 	RateLimit        RateLimit
+	Batch            Batch
 	CacheTTL         time.Duration
 	Providers        map[string]Provider
 	Models           map[string][]Route
@@ -73,6 +80,7 @@ type rawConfig struct {
 		Cooldown  duration `json:"cooldown"`
 	} `json:"breaker"`
 	RateLimit RateLimit `json:"rate_limit"`
+	Batch     Batch     `json:"batch"`
 	Cache     struct {
 		TTL duration `json:"ttl"`
 	} `json:"cache"`
@@ -113,6 +121,11 @@ func Load(r io.Reader) (*Config, error) {
 	// obrigatório, como os preços.
 	if raw.RateLimit.RequestsPerMinute <= 0 || raw.RateLimit.TokensPerMinute <= 0 {
 		problems = append(problems, errors.New("rate_limit precisa de requests_per_minute e tokens_per_minute positivos"))
+	}
+
+	// Sem padrão, o lote de uma chave sem limites próprios não teria teto.
+	if raw.Batch.LinesPerDay <= 0 || raw.Batch.MaxTokensPerLine <= 0 {
+		problems = append(problems, errors.New("batch precisa de lines_per_day e max_tokens_per_line positivos"))
 	}
 
 	// Sem prazo, uma resposta ficaria no cache para sempre, mesmo depois de o
@@ -177,6 +190,7 @@ func Load(r io.Reader) (*Config, error) {
 		BreakerThreshold: raw.Breaker.Threshold,
 		BreakerCooldown:  time.Duration(raw.Breaker.Cooldown),
 		RateLimit:        raw.RateLimit,
+		Batch:            raw.Batch,
 		CacheTTL:         time.Duration(raw.Cache.TTL),
 		Providers:        raw.Providers,
 		Models:           raw.Models,

@@ -41,6 +41,8 @@ type Server struct {
 	metrics       *telemetry.Metrics
 	usage         UsageSink
 	files         FileStore
+	batches       BatchStore
+	batchLimits   BatchLimits
 }
 
 // Options são as dependências do Server. Uma struct, e não argumentos, porque
@@ -61,11 +63,14 @@ type Options struct {
 	Usage UsageSink
 	// Files nil desliga as rotas de arquivos.
 	Files FileStore
+	// Batches nil desliga as rotas de lotes, que também precisam de Files.
+	Batches     BatchStore
+	BatchLimits BatchLimits
 }
 
 // New cria um Server.
 func New(o Options) *Server {
-	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files}
+	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files, batches: o.Batches, batchLimits: o.BatchLimits}
 }
 
 // Handler devolve o http.Handler com as rotas da API.
@@ -83,6 +88,9 @@ func (s *Server) Handler() http.Handler {
 			r.Post("/v1/files", s.uploadFile)
 			r.Get("/v1/files/{id}", s.getFile)
 			r.Get("/v1/files/{id}/content", s.fileContent)
+		}
+		if s.files != nil && s.batches != nil {
+			r.Post("/v1/batches", s.createBatch)
 		}
 	})
 	// Por fora de tudo, para o id, o access log e a autenticação ficarem dentro do

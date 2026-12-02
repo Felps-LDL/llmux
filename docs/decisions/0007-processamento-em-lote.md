@@ -1,6 +1,6 @@
 # ADR 0007 — Processamento em lote (`/v1/batches`)
 
-- Status: aceito, com o orçamento da decisão 4 a confirmar
+- Status: aceito
 - Data: 2026-11-30
 - Fase: 4
 
@@ -39,7 +39,7 @@ O estado de cada linha fica no Postgres, e a mensagem só carrega `(batch_id, li
 ### 2. O worker grava o resultado e o uso na mesma transação
 
 O resultado da linha e o evento de uso vão juntos, num `UPDATE ... WHERE status =
-'pending'` e num `INSERT` em `usage_events`, na mesma transação. Assim, o uso do lote
+'running'` e num `INSERT` em `usage_events`, na mesma transação. Assim, o uso do lote
 não passa pela fila de uso: uma transação do Postgres já garante "os dois ou nenhum",
 sem precisar de ADR 0006 nenhum.
 
@@ -75,26 +75,50 @@ worker. Ele limita quanto o lote ocupa de cada provedor.
 
 **O prefetch controla a vazão, e não o total.** Sem outro teto, o lote seria o único
 caminho em que uma chave gasta sem limite: nada impediria cem lotes de mil linhas.
-Por isso **cada chave tem um orçamento diário de linhas de lote**, separado do balde do
+Por isso **cada chave tem uma cota diária de linhas de lote**, separada do balde do
 minuto:
 
-- **Uma coluna nova em `api_keys`, `batch_lines_per_day`**, com um padrão na config,
+- **O limite** é a coluna `batch_lines_per_day` em `api_keys`, com um padrão na config,
   como os limites do ADR 0004.
+- **O consumido é a soma de `total_lines` dos lotes da chave criados no dia**, em
+  `batches`, com índice em `(api_key_id, created_at)`. São duas formas descartadas: um
+  contador por dia, que seria um estado a mais para manter igual aos lotes, e contar
+  `batch_lines`, que leria até mil linhas por lote para o mesmo número. A consequência:
+  uma retenção futura não pode apagar lotes do dia corrente, ou devolveria a cota.
 - **A conferência acontece na criação do lote**, numa transação que trava a linha da
-  chave (`SELECT ... FOR UPDATE`). Sem a trava, dois lotes criados ao mesmo tempo
-  leriam o mesmo saldo e passariam juntos.
-- **O dia é o dia UTC.** Uma janela móvel de 24 h seria mais justa, mas ninguém
-  consegue prever "quando meu saldo volta" com ela.
-- **Um lote cancelado continua contando.** Devolver o saldo das linhas não processadas
-  é possível, mas criar e cancelar é exatamente o padrão que um teto precisa
-  aguentar.
-- **Acima do orçamento, a criação devolve `429`**, e nenhuma linha é gravada.
+  chave. Sem a trava, dois lotes criados ao mesmo tempo leriam o mesmo saldo e
+  passariam juntos. A trava é `FOR NO KEY UPDATE`, e não `FOR UPDATE`: todo `INSERT`
+  que referencia a chave pega `FOR KEY SHARE`, que conflita com `FOR UPDATE`, e criar
+  um lote pararia a gravação de uso. A soma é um comando separado, depois da trava,
+  para enxergar o lote que a segurava.
+- **O dia é o dia UTC**, e não uma janela móvel de 24 h: o cliente sabe quando a cota
+  volta. **O preço é a rajada na virada:** uma chave pode gastar a cota às 23h59 e de
+  novo às 00h01. Para conter custo é tolerável, porque a média diária se mantém.
+- **Um lote cancelado continua contando.** Se cancelar devolvesse a cota, criar e
+  cancelar em laço a anularia. A mensagem de erro da API diz isso.
+- **Acima da cota, a criação devolve `429`**, e nenhuma linha é gravada. A resposta leva
+  `X-Should-Retry: false`, porque repetir não adianta até a virada do dia.
 
 **Linhas, e não tokens:** os tokens de saída só são conhecidos depois da chamada, e
-reservá-los pelo `max_tokens`, como o ADR 0004 faz, exigiria acertar a conta depois.
-O teto de linhas limita o número de chamadas, mas não o tamanho de cada uma: uma linha
-sem `max_tokens` pode gerar até o máximo do modelo. **Essa é uma lacuna nomeada**, e o
-orçamento por tokens fica no backlog.
+reservá-los exigiria acertar a conta depois, como no ADR 0004. Uma cota diária por
+tokens é uma **lacuna nomeada**, no backlog.
+
+**Toda linha precisa de `max_tokens`** (ou `max_completion_tokens`), até o limite da
+chave, `batch_max_tokens_per_line`. Sem isso, uma linha geraria até o máximo do modelo,
+e a cota em linhas não limitaria a saída. Uma linha fora da regra recusa o lote inteiro.
+É uma diferença para a OpenAI, onde o campo é opcional.
+
+O pior caso por dia e por chave:
+
+```
+saída   = linhas × max_tokens × preço de saída
+entrada = linhas × tokens do prompt × preço de entrada
+```
+
+**A entrada ainda não tem um teto útil.** `max_tokens` não a limita, e o único limite de
+uma linha é o do arquivo, 10 MB. As tentativas também multiplicam o pior caso: uma
+reentrega (decisão 3) ou um fallback pode cobrar a mesma linha de novo. Um limite de
+bytes por linha fecharia a entrada, e está no backlog.
 
 **Trade-off aceito:** o lote ainda disputa o limite do *provedor* com o tráfego online.
 Uma prioridade de verdade exigiria um limite global por provedor, e fica no backlog.
@@ -136,7 +160,7 @@ Uma prioridade de verdade exigiria um limite global por provedor, e fica no back
   gateway paga.
 - **Listar arquivos e apagá-los** (`GET /v1/files`, `DELETE`), e a retenção dos lotes.
   Vão para o backlog.
-- **O orçamento por tokens**, a lacuna nomeada na decisão 4.
+- **A cota por tokens**, a lacuna nomeada na decisão 4.
 
 ## Critério de aceitação
 
@@ -150,7 +174,7 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
    com cada `custom_id` uma vez;
 5. outra chave não enxerga o lote;
 6. duas leituras do arquivo de saída dão bytes idênticos;
-7. um lote acima do orçamento diário é recusado com `429`.
+7. um lote acima da cota diária é recusado com `429`.
 
 ## Consequências
 

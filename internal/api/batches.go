@@ -1,0 +1,198 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/Felps-LDL/llmux/internal/store"
+)
+
+const (
+	maxBatchLines = 1000
+	// O corpo do pedido só tem o id do arquivo e alguns campos.
+	maxBatchBodyBytes = 64 << 10
+	batchWindow       = "24h"
+)
+
+// BatchStore guarda os lotes.
+type BatchStore interface {
+	CreateBatch(ctx context.Context, keyID int64, n store.NewBatch) (store.Batch, error)
+}
+
+// BatchLimits são os limites de lote das chaves que não têm limites próprios.
+type BatchLimits struct {
+	LinesPerDay      int
+	MaxTokensPerLine int
+}
+
+type batchRequest struct {
+	InputFileID      string `json:"input_file_id"`
+	Endpoint         string `json:"endpoint"`
+	CompletionWindow string `json:"completion_window"`
+}
+
+type batchCounts struct {
+	Total     int `json:"total"`
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+}
+
+type batchObject struct {
+	ID               string      `json:"id"`
+	Object           string      `json:"object"`
+	Endpoint         string      `json:"endpoint"`
+	InputFileID      string      `json:"input_file_id"`
+	CompletionWindow string      `json:"completion_window"`
+	Status           string      `json:"status"`
+	CreatedAt        int64       `json:"created_at"`
+	ExpiresAt        int64       `json:"expires_at"`
+	RequestCounts    batchCounts `json:"request_counts"`
+}
+
+func toBatchObject(b store.Batch) batchObject {
+	return batchObject{
+		ID: b.ID, Object: "batch", Endpoint: b.Endpoint, InputFileID: b.InputFileID,
+		CompletionWindow: b.CompletionWindow, Status: b.Status,
+		CreatedAt: b.CreatedAt.Unix(), ExpiresAt: b.ExpiresAt.Unix(),
+		RequestCounts: batchCounts{Total: b.TotalLines},
+	}
+}
+
+func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBatchBodyBytes)
+	var in batchRequest
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "corpo do pedido não é um JSON válido")
+		return
+	}
+	switch {
+	case in.Endpoint != chatPath:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "endpoint precisa ser "+chatPath)
+		return
+	case in.CompletionWindow != batchWindow:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "completion_window precisa ser "+batchWindow)
+		return
+	}
+
+	key := keyFrom(r.Context())
+	content, err := s.files.FileContent(r.Context(), key.ID, in.InputFileID)
+	if err != nil {
+		writeFileError(w, r, err)
+		return
+	}
+	maxTokens := s.batchLimits.MaxTokensPerLine
+	if key.Limits.BatchMaxTokensPerLine > 0 {
+		maxTokens = key.Limits.BatchMaxTokensPerLine
+	}
+	lines, err := parseBatchLines(content, in.Endpoint, maxTokens)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+
+	b, err := s.batches.CreateBatch(r.Context(), key.ID, store.NewBatch{
+		InputFileID: in.InputFileID, Endpoint: in.Endpoint, CompletionWindow: in.CompletionWindow,
+		Lines: lines, DefaultLinesPerDay: s.batchLimits.LinesPerDay,
+	})
+	var quota *store.QuotaError
+	switch {
+	case errors.As(err, &quota):
+		// Os SDKs da OpenAI repetem um 429 sozinhos, e a cota só volta na virada do dia.
+		w.Header().Set("X-Should-Retry", "false")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", fmt.Sprintf(
+			"cota diária de linhas de lote excedida: limite %d, já usadas %d, este lote pede %d. "+
+				"A cota renova às 00:00 UTC. Lotes cancelados continuam contando: se cancelar devolvesse "+
+				"a cota, criar e cancelar em sequência anularia o limite.",
+			quota.Limit, quota.Used, quota.Requested))
+		return
+	case err != nil:
+		slog.ErrorContext(r.Context(), "criando lote", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "não foi possível criar o lote")
+		return
+	}
+	writeJSON(w, http.StatusOK, toBatchObject(b))
+}
+
+// parseBatchLines valida o arquivo inteiro: um lote aceito pela metade deixaria o
+// cliente sem saber quais linhas valeram.
+func parseBatchLines(content []byte, endpoint string, maxTokens int) ([]store.BatchLine, error) {
+	var lines []store.BatchLine
+	seen := map[string]bool{}
+	number := 0
+	for raw := range bytes.SplitSeq(content, []byte("\n")) {
+		number++
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 {
+			continue
+		}
+		if len(lines) == maxBatchLines {
+			return nil, fmt.Errorf("o arquivo passa de %d linhas", maxBatchLines)
+		}
+		line, err := parseBatchLine(raw, endpoint, maxTokens)
+		if err != nil {
+			return nil, fmt.Errorf("linha %d: %w", number, err)
+		}
+		if seen[line.CustomID] {
+			return nil, fmt.Errorf("linha %d: custom_id %q repetido", number, line.CustomID)
+		}
+		seen[line.CustomID] = true
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return nil, errors.New("o arquivo não tem linhas")
+	}
+	return lines, nil
+}
+
+func parseBatchLine(raw []byte, endpoint string, maxTokens int) (store.BatchLine, error) {
+	var in struct {
+		CustomID string          `json:"custom_id"`
+		Method   string          `json:"method"`
+		URL      string          `json:"url"`
+		Body     json.RawMessage `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return store.BatchLine{}, errors.New("não é um JSON válido")
+	}
+	switch {
+	case in.CustomID == "":
+		return store.BatchLine{}, errors.New("custom_id é obrigatório")
+	// O Postgres não guarda o caractere nulo em text, e a gravação viraria um 500.
+	case strings.ContainsRune(in.CustomID, 0):
+		return store.BatchLine{}, errors.New("custom_id tem um caractere nulo")
+	case in.Method != http.MethodPost:
+		return store.BatchLine{}, errors.New("method precisa ser POST")
+	case in.URL != endpoint:
+		return store.BatchLine{}, fmt.Errorf("url precisa ser %s, o endpoint do lote", endpoint)
+	case len(in.Body) == 0:
+		return store.BatchLine{}, errors.New("body é obrigatório")
+	}
+
+	var body chatRequest
+	if err := json.Unmarshal(in.Body, &body); err != nil {
+		return store.BatchLine{}, errors.New("body não é um pedido de chat válido")
+	}
+	if body.Stream {
+		return store.BatchLine{}, errors.New("stream não é aceito em lote")
+	}
+	// A mesma conversão do caminho online, para o limite conferido ser o que chega ao
+	// provedor: max_completion_tokens prevalece sobre max_tokens.
+	req, err := toProviderRequest(body)
+	if err != nil {
+		return store.BatchLine{}, err
+	}
+	switch {
+	// Sem limite de saída, a cota em linhas não limita o gasto (ADR 0007).
+	case req.MaxTokens == 0:
+		return store.BatchLine{}, errors.New("max_tokens (ou max_completion_tokens) é obrigatório em lote")
+	case req.MaxTokens > maxTokens:
+		return store.BatchLine{}, fmt.Errorf("max_tokens %d passa do limite da chave por linha, %d", req.MaxTokens, maxTokens)
+	}
+	return store.BatchLine{CustomID: in.CustomID, Body: in.Body}, nil
+}

@@ -24,6 +24,9 @@ const keyPrefix = "llmux_"
 type Limits struct {
 	RequestsPerMinute int
 	TokensPerMinute   int
+	// Os limites de lote (ADR 0007).
+	BatchLinesPerDay      int
+	BatchMaxTokensPerLine int
 }
 
 // APIKey é uma chave de API, sem o segredo: ele só existe na resposta de CreateKey.
@@ -62,9 +65,9 @@ func (s *Store) CreateKey(ctx context.Context, name string, limits Limits) (stri
 	// negativo é recusado pelo CHECK da tabela, que vale para qualquer escrita, e
 	// não só para as que passam por aqui.
 	err := s.pool.QueryRow(ctx,
-		`INSERT INTO api_keys (name, key_hash, requests_per_minute, tokens_per_minute)
-		 VALUES ($1, $2, NULLIF($3, 0), NULLIF($4, 0)) RETURNING id, created_at`,
-		name, hashKey(secret), limits.RequestsPerMinute, limits.TokensPerMinute,
+		`INSERT INTO api_keys (name, key_hash, requests_per_minute, tokens_per_minute, batch_lines_per_day, batch_max_tokens_per_line)
+		 VALUES ($1, $2, NULLIF($3, 0), NULLIF($4, 0), NULLIF($5, 0), NULLIF($6, 0)) RETURNING id, created_at`,
+		name, hashKey(secret), limits.RequestsPerMinute, limits.TokensPerMinute, limits.BatchLinesPerDay, limits.BatchMaxTokensPerLine,
 	).Scan(&key.ID, &key.CreatedAt)
 	if err != nil {
 		return "", APIKey{}, fmt.Errorf("store: criando chave: %w", err)
@@ -76,10 +79,12 @@ func (s *Store) CreateKey(ctx context.Context, name string, limits Limits) (stri
 func (s *Store) LookupKey(ctx context.Context, secret string) (APIKey, error) {
 	var key APIKey
 	err := s.pool.QueryRow(ctx,
-		`SELECT id, name, created_at, COALESCE(requests_per_minute, 0), COALESCE(tokens_per_minute, 0)
+		`SELECT id, name, created_at, COALESCE(requests_per_minute, 0), COALESCE(tokens_per_minute, 0),
+		        COALESCE(batch_lines_per_day, 0), COALESCE(batch_max_tokens_per_line, 0)
 		 FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL`,
 		hashKey(secret),
-	).Scan(&key.ID, &key.Name, &key.CreatedAt, &key.Limits.RequestsPerMinute, &key.Limits.TokensPerMinute)
+	).Scan(&key.ID, &key.Name, &key.CreatedAt, &key.Limits.RequestsPerMinute, &key.Limits.TokensPerMinute,
+		&key.Limits.BatchLinesPerDay, &key.Limits.BatchMaxTokensPerLine)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return APIKey{}, ErrKeyNotFound
 	}

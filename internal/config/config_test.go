@@ -14,6 +14,7 @@ const valid = `{
         "attempt_timeout": "30s",
         "breaker": {"threshold": 5, "cooldown": "1m"},
         "rate_limit": {"requests_per_minute": 60, "tokens_per_minute": 100000},
+        "batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024},
         "cache": {"ttl": "1h"},
         "models": {"fast": [{"provider": "ollama", "model": "m"}]},
         "prices": [{"provider": "ollama", "model": "m", "input_per_million": 0, "output_per_million": 0}],
@@ -78,6 +79,9 @@ func TestLoadRecusaConfigInvalida(t *testing.T) {
 		{name: "sem rate_limit", old: `"rate_limit": {"requests_per_minute": 60, "tokens_per_minute": 100000},`, new: ``, want: "rate_limit"},
 		{name: "sem cache", old: `"cache": {"ttl": "1h"},`, new: ``, want: "cache.ttl"},
 		{name: "ttl zero", old: `"ttl": "1h"`, new: `"ttl": "0s"`, want: "cache.ttl"},
+		{name: "sem batch", old: `"batch": {"lines_per_day": 5000, "max_tokens_per_line": 1024},`, new: ``, want: "batch"},
+		{name: "cota de lote zero", old: `"lines_per_day": 5000`, new: `"lines_per_day": 0`, want: "batch"},
+		{name: "max_tokens de lote zero", old: `"max_tokens_per_line": 1024`, new: `"max_tokens_per_line": 0`, want: "batch"},
 		{name: "tokens por minuto zero", old: `"tokens_per_minute": 100000`, new: `"tokens_per_minute": 0`, want: "rate_limit"},
 	}
 
