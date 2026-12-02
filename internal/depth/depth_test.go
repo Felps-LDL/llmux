@@ -40,7 +40,7 @@ func scrape(t *testing.T, m *telemetry.Metrics) string {
 // que mais importa ver.
 func TestFonteQueFalhaSomeEAOutraContinua(t *testing.T) {
 	m := telemetry.NewMetrics(nil)
-	broker := &fakeBroker{depths: map[string]int{"llmux.usage": 42, "llmux.usage.dlq": 1}}
+	broker := &fakeBroker{depths: map[string]int{"llmux.usage": 42, "llmux.usage.dlq": 1, "llmux.batch": 5, "llmux.batch.dlq": 2}}
 	outbox := &fakeOutbox{n: 7}
 
 	depth.Once(t.Context(), broker, outbox, m)
@@ -48,6 +48,8 @@ func TestFonteQueFalhaSomeEAOutraContinua(t *testing.T) {
 	for _, want := range []string{
 		`llm_queue_depth{queue="llmux.usage"} 42`,
 		`llm_queue_depth{queue="llmux.usage.dlq"} 1`,
+		`llm_queue_depth{queue="llmux.batch"} 5`,
+		`llm_queue_depth{queue="llmux.batch.dlq"} 2`,
 		`llm_queue_depth{queue="usage_outbox"} 7`,
 	} {
 		if !strings.Contains(out, want) {
@@ -59,7 +61,7 @@ func TestFonteQueFalhaSomeEAOutraContinua(t *testing.T) {
 	outbox.n = 30
 	depth.Once(t.Context(), broker, outbox, m)
 	out = scrape(t, m)
-	if strings.Contains(out, `queue="llmux.usage"`) || strings.Contains(out, `queue="llmux.usage.dlq"`) {
+	if strings.Contains(out, `queue="llmux.`) {
 		t.Errorf("as séries do broker continuam com o broker fora:\n%s", out)
 	}
 	if !strings.Contains(out, `llm_queue_depth{queue="usage_outbox"} 30`) {

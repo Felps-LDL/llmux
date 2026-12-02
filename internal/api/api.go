@@ -42,6 +42,7 @@ type Server struct {
 	usage         UsageSink
 	files         FileStore
 	batches       BatchStore
+	batchLines    LinePublisher
 	batchLimits   BatchLimits
 }
 
@@ -63,14 +64,15 @@ type Options struct {
 	Usage UsageSink
 	// Files nil desliga as rotas de arquivos.
 	Files FileStore
-	// Batches nil desliga as rotas de lotes, que também precisam de Files.
+	// Batches nil desliga as rotas de lotes, que também precisam de Files e BatchLines.
 	Batches     BatchStore
+	BatchLines  LinePublisher
 	BatchLimits BatchLimits
 }
 
 // New cria um Server.
 func New(o Options) *Server {
-	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files, batches: o.Batches, batchLimits: o.BatchLimits}
+	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files, batches: o.Batches, batchLines: o.BatchLines, batchLimits: o.BatchLimits}
 }
 
 // Handler devolve o http.Handler com as rotas da API.
@@ -89,8 +91,10 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/v1/files/{id}", s.getFile)
 			r.Get("/v1/files/{id}/content", s.fileContent)
 		}
-		if s.files != nil && s.batches != nil {
+		if s.files != nil && s.batches != nil && s.batchLines != nil {
 			r.Post("/v1/batches", s.createBatch)
+			r.Get("/v1/batches/{id}", s.getBatch)
+			r.Post("/v1/batches/{id}/cancel", s.cancelBatch)
 		}
 	})
 	// Por fora de tudo, para o id, o access log e a autenticação ficarem dentro do

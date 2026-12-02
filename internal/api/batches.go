@@ -9,6 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/Felps-LDL/llmux/internal/store"
 )
@@ -18,11 +21,25 @@ const (
 	// O corpo do pedido só tem o id do arquivo e alguns campos.
 	maxBatchBodyBytes = 64 << 10
 	batchWindow       = "24h"
+	// Um token tem ao menos um byte, então isto limita também os tokens de entrada de
+	// uma linha, que max_tokens não limita (ADR 0007).
+	maxBatchLineBytes = 64 << 10
+	// O prazo para publicar todas as linhas. Cabe nos 30 s do desligamento do
+	// servidor HTTP.
+	batchPublishTimeout = 15 * time.Second
 )
 
 // BatchStore guarda os lotes.
 type BatchStore interface {
 	CreateBatch(ctx context.Context, keyID int64, n store.NewBatch) (store.Batch, error)
+	GetBatch(ctx context.Context, keyID int64, id string) (store.Batch, error)
+	CancelBatch(ctx context.Context, keyID int64, id string) (store.Batch, error)
+	FailBatch(ctx context.Context, id string) error
+}
+
+// LinePublisher publica as linhas de um lote na fila.
+type LinePublisher interface {
+	PublishLines(ctx context.Context, batchID string, n int) error
 }
 
 // BatchLimits são os limites de lote das chaves que não têm limites próprios.
@@ -52,6 +69,9 @@ type batchObject struct {
 	Status           string      `json:"status"`
 	CreatedAt        int64       `json:"created_at"`
 	ExpiresAt        int64       `json:"expires_at"`
+	FailedAt         *int64      `json:"failed_at"`
+	CancellingAt     *int64      `json:"cancelling_at"`
+	CancelledAt      *int64      `json:"cancelled_at"`
 	RequestCounts    batchCounts `json:"request_counts"`
 }
 
@@ -60,8 +80,16 @@ func toBatchObject(b store.Batch) batchObject {
 		ID: b.ID, Object: "batch", Endpoint: b.Endpoint, InputFileID: b.InputFileID,
 		CompletionWindow: b.CompletionWindow, Status: b.Status,
 		CreatedAt: b.CreatedAt.Unix(), ExpiresAt: b.ExpiresAt.Unix(),
-		RequestCounts: batchCounts{Total: b.TotalLines},
+		FailedAt: unixOrNil(b.FailedAt), CancellingAt: unixOrNil(b.CancellingAt), CancelledAt: unixOrNil(b.CancelledAt),
+		RequestCounts: batchCounts{Total: b.TotalLines, Completed: b.CompletedLines, Failed: b.FailedLines},
 	}
+}
+
+func unixOrNil(t *time.Time) *int64 {
+	if t == nil {
+		return nil
+	}
+	return new(t.Unix())
 }
 
 func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) {
@@ -116,7 +144,54 @@ func (s *Server) createBatch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "não foi possível criar o lote")
 		return
 	}
+
+	// Sem o cancelamento do pedido: um lote falho não conta na cota, e um cliente que
+	// desconectasse no meio da publicação teria linhas processadas de graça.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), batchPublishTimeout)
+	defer cancel()
+	if err := s.batchLines.PublishLines(ctx, b.ID, b.TotalLines); err != nil {
+		slog.ErrorContext(ctx, "publicando lote", "batch_id", b.ID, "error", err)
+		// Um prazo novo: o da publicação pode ser justamente o que acabou.
+		failCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if err := s.batches.FailBatch(failCtx, b.ID); err != nil {
+			slog.ErrorContext(failCtx, "marcando lote como falho", "batch_id", b.ID, "error", err)
+		}
+		writeError(w, http.StatusServiceUnavailable, "server_error", "a fila de lotes está indisponível; o lote não foi aceito e não conta na cota, tente de novo")
+		return
+	}
 	writeJSON(w, http.StatusOK, toBatchObject(b))
+}
+
+func (s *Server) getBatch(w http.ResponseWriter, r *http.Request) {
+	b, err := s.batches.GetBatch(r.Context(), keyFrom(r.Context()).ID, chi.URLParam(r, "id"))
+	if err != nil {
+		writeBatchError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toBatchObject(b))
+}
+
+func (s *Server) cancelBatch(w http.ResponseWriter, r *http.Request) {
+	b, err := s.batches.CancelBatch(r.Context(), keyFrom(r.Context()).ID, chi.URLParam(r, "id"))
+	if err != nil {
+		writeBatchError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toBatchObject(b))
+}
+
+func writeBatchError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, store.ErrBatchNotFound):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "lote não encontrado")
+	case errors.Is(err, store.ErrBatchFinished):
+		// 400, e não 409: os SDKs da OpenAI repetem um 409 sozinhos.
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "o lote já terminou e não pode ser cancelado")
+	default:
+		slog.ErrorContext(r.Context(), "acessando lote", "error", err)
+		writeError(w, http.StatusInternalServerError, "server_error", "não foi possível acessar o lote")
+	}
 }
 
 // parseBatchLines valida o arquivo inteiro: um lote aceito pela metade deixaria o
@@ -133,6 +208,9 @@ func parseBatchLines(content []byte, endpoint string, maxTokens int) ([]store.Ba
 		}
 		if len(lines) == maxBatchLines {
 			return nil, fmt.Errorf("o arquivo passa de %d linhas", maxBatchLines)
+		}
+		if len(raw) > maxBatchLineBytes {
+			return nil, fmt.Errorf("linha %d: passa de %d bytes", number, maxBatchLineBytes)
 		}
 		line, err := parseBatchLine(raw, endpoint, maxTokens)
 		if err != nil {

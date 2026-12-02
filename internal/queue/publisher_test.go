@@ -60,7 +60,7 @@ func channel(t *testing.T) *amqp.Channel {
 	if err := queue.DeclareTopology(ch); err != nil {
 		t.Fatalf("DeclareTopology: %v", err)
 	}
-	for _, q := range []string{queue.UsageQueue, queue.DeadLetterQueue} {
+	for _, q := range queue.InspectedQueues {
 		if _, err := ch.QueuePurge(q, false); err != nil {
 			t.Fatalf("esvaziando %s: %v", q, err)
 		}

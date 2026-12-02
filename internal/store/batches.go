@@ -10,6 +10,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var (
+	// ErrBatchNotFound indica um lote inexistente ou de outra chave, como
+	// ErrFileNotFound.
+	ErrBatchNotFound = errors.New("store: lote não encontrado")
+	// ErrBatchFinished indica um lote que já terminou e não pode ser cancelado.
+	ErrBatchFinished = errors.New("store: lote já terminou")
+)
+
 // batchWindow é o único completion_window aceito, "24h", como na OpenAI.
 const batchWindow = 24 * time.Hour
 
@@ -48,6 +56,9 @@ type Batch struct {
 	TotalLines       int
 	CreatedAt        time.Time
 	ExpiresAt        time.Time
+	// Nil até o lote passar por cada estado.
+	FailedAt, CancellingAt, CancelledAt *time.Time
+	CompletedLines, FailedLines         int
 }
 
 // CreateBatch confere a cota diária e grava o lote com as linhas, ou nada. Acima da
@@ -110,10 +121,12 @@ func checkQuota(ctx context.Context, tx pgx.Tx, keyID int64, n NewBatch) error {
 	}
 
 	// O 'UTC' explícito: sem ele, o dia seria o do fuso da sessão. Um lote cancelado
-	// conta, ou criar e cancelar em laço derrubaria a cota.
+	// conta, ou criar e cancelar em laço derrubaria a cota. Um que falhou não: é o
+	// broker fora do ar, que o cliente não controla, e o 503 manda repetir.
 	if err := tx.QueryRow(ctx, `
 		SELECT COALESCE(sum(total_lines), 0) FROM batches
-		WHERE api_key_id = $1 AND created_at >= date_trunc('day', now(), 'UTC')`,
+		WHERE api_key_id = $1 AND created_at >= date_trunc('day', now(), 'UTC')
+		  AND status <> 'failed'`,
 		keyID).Scan(&used); err != nil {
 		return fmt.Errorf("store: somando a cota: %w", err)
 	}
@@ -121,4 +134,75 @@ func checkQuota(ctx context.Context, tx pgx.Tx, keyID int64, n NewBatch) error {
 		return &QuotaError{Limit: limit, Used: used, Requested: len(n.Lines)}
 	}
 	return nil
+}
+
+// GetBatch devolve um lote da chave keyID, com a contagem das linhas.
+func (s *Store) GetBatch(ctx context.Context, keyID int64, id string) (Batch, error) {
+	b := Batch{ID: id}
+	// Um comando só: o estado e as contagens vêm da mesma visão do banco.
+	err := s.pool.QueryRow(ctx, `
+		SELECT b.input_file_id, b.endpoint, b.completion_window, b.status, b.total_lines,
+		       b.created_at, b.expires_at, b.failed_at, b.cancelling_at, b.cancelled_at,
+		       (SELECT count(*) FROM batch_lines l WHERE l.batch_id = b.id AND l.status = 'completed'),
+		       (SELECT count(*) FROM batch_lines l WHERE l.batch_id = b.id AND l.status = 'failed')
+		FROM batches b WHERE b.id = $1 AND b.api_key_id = $2`, id, keyID,
+	).Scan(&b.InputFileID, &b.Endpoint, &b.CompletionWindow, &b.Status, &b.TotalLines,
+		&b.CreatedAt, &b.ExpiresAt, &b.FailedAt, &b.CancellingAt, &b.CancelledAt,
+		&b.CompletedLines, &b.FailedLines)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Batch{}, ErrBatchNotFound
+	}
+	if err != nil {
+		return Batch{}, fmt.Errorf("store: buscando lote: %w", err)
+	}
+	return b, nil
+}
+
+// FailBatch marca como falho um lote em andamento que não pôde ser publicado. Um lote
+// que saiu desse estado no meio tempo, como um cancelado, fica como está.
+func (s *Store) FailBatch(ctx context.Context, id string) error {
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE batches SET status = 'failed', failed_at = now()
+		WHERE id = $1 AND status = 'in_progress'`, id); err != nil {
+		return fmt.Errorf("store: marcando lote como falho: %w", err)
+	}
+	return nil
+}
+
+// CancelBatch cancela um lote da chave keyID. Sem linhas em execução, ele já sai
+// cancelado; com elas, fica em cancelamento até a última fechar. Cancelar de novo não
+// muda nada, e um lote terminado é ErrBatchFinished.
+func (s *Store) CancelBatch(ctx context.Context, keyID int64, id string) (Batch, error) {
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `
+			UPDATE batches SET status = 'cancelling', cancelling_at = now()
+			WHERE id = $1 AND api_key_id = $2 AND status = 'in_progress'`, id, keyID)
+		if err != nil {
+			return fmt.Errorf("store: cancelando lote: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return nil
+		}
+		// Um comando separado, depois de travar o lote: o worker também o trava para
+		// pôr uma linha em execução (ADR 0007), então toda linha que começou antes
+		// já está visível aqui, e nenhuma começa depois.
+		if _, err := tx.Exec(ctx, `
+			UPDATE batches SET status = 'cancelled', cancelled_at = now()
+			WHERE id = $1 AND NOT EXISTS (
+				SELECT 1 FROM batch_lines WHERE batch_id = $1 AND status = 'running')`, id); err != nil {
+			return fmt.Errorf("store: cancelando lote: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return Batch{}, err
+	}
+	b, err := s.GetBatch(ctx, keyID, id)
+	if err != nil {
+		return Batch{}, err
+	}
+	if b.Status != "cancelling" && b.Status != "cancelled" {
+		return Batch{}, ErrBatchFinished
+	}
+	return b, nil
 }

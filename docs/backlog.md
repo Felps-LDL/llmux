@@ -62,9 +62,8 @@ existe; nenhum entra sem passar pela fase em andamento.
 - **Cota diária de lote por tokens, além da de linhas.** A cota em linhas com
   `max_tokens` obrigatório limita o pior caso da saída, e não o consumo real. Lacuna
   nomeada no ADR 0007, decisão 4.
-- **Limite de bytes por linha de lote.** Sem ele, a entrada só é limitada pelos 10 MB
-  do arquivo, e o pior caso de gasto da cota não é um número útil. Origem: ADR 0007,
-  decisão 4.
+- **Republicar lotes gravados e nunca publicados.** Um gateway que morre entre as duas
+  etapas deixa o lote parado até expirar. Origem: ADR 0007.
 - **Guardar o `metadata` do lote.** Hoje é aceito e ignorado.
 - **Limite global por provedor, com prioridade para o tráfego online.** O lote não usa
   o balde por chave, mas ainda disputa o limite do próprio provedor com quem está

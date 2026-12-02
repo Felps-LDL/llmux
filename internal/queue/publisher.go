@@ -36,16 +36,13 @@ const (
 // concorrente: um canal com confirmações pertence a uma goroutine só, que no gateway
 // é o laço do publicador.
 type Publisher struct {
-	url     string
-	conn    *amqp.Connection
-	ch      *amqp.Channel
-	returns chan amqp.Return
+	sender
 }
 
 // NewPublisher cria um Publisher. A conexão é aberta no primeiro Publish, e reaberta
 // depois de uma queda: o broker fora do ar na subida do gateway não é erro (ADR 0006).
 func NewPublisher(url string) *Publisher {
-	return &Publisher{url: url}
+	return &Publisher{sender{url: url, exchange: UsageExchange}}
 }
 
 // Publish publica os eventos e devolve os ids confirmados pelo broker. Um evento só é
@@ -53,9 +50,33 @@ func NewPublisher(url string) *Publisher {
 // novo, ou derramados na contingência. Pode devolver uma parte confirmada junto com
 // um erro.
 func (p *Publisher) Publish(ctx context.Context, events []usage.Event) ([]string, error) {
+	messages := make([]amqp.Publishing, len(events))
+	for i, e := range events {
+		body, err := json.Marshal(e)
+		if err != nil {
+			return nil, fmt.Errorf("queue: codificando evento: %w", err)
+		}
+		messages[i] = amqp.Publishing{MessageId: e.ID, Timestamp: e.CreatedAt, Body: body}
+	}
+	return p.send(ctx, messages)
+}
+
+// sender publica numa exchange com confirmação, e se reconecta depois de uma queda.
+// Não é seguro para uso concorrente.
+type sender struct {
+	url      string
+	exchange string
+	conn     *amqp.Connection
+	ch       *amqp.Channel
+	returns  chan amqp.Return
+}
+
+// send publica as mensagens em lotes de até maxBatch e devolve os MessageId
+// confirmados.
+func (p *sender) send(ctx context.Context, messages []amqp.Publishing) ([]string, error) {
 	var confirmed []string
-	for start := 0; start < len(events); start += maxBatch {
-		ids, err := p.publishBatch(ctx, events[start:min(start+maxBatch, len(events))])
+	for start := 0; start < len(messages); start += maxBatch {
+		ids, err := p.sendBatch(ctx, messages[start:min(start+maxBatch, len(messages))])
 		confirmed = append(confirmed, ids...)
 		if err != nil {
 			return confirmed, err
@@ -64,7 +85,7 @@ func (p *Publisher) Publish(ctx context.Context, events []usage.Event) ([]string
 	return confirmed, nil
 }
 
-func (p *Publisher) publishBatch(ctx context.Context, events []usage.Event) ([]string, error) {
+func (p *sender) sendBatch(ctx context.Context, messages []amqp.Publishing) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, confirmTimeout)
 	defer cancel()
 
@@ -78,28 +99,20 @@ func (p *Publisher) publishBatch(ctx context.Context, events []usage.Event) ([]s
 		id      string
 		confirm *amqp.DeferredConfirmation
 	}
-	sent := make([]pending, 0, len(events))
-	for _, e := range events {
-		body, err := json.Marshal(e)
-		if err != nil {
-			return nil, fmt.Errorf("queue: codificando evento: %w", err)
-		}
+	sent := make([]pending, 0, len(messages))
+	for _, m := range messages {
+		// Persistente: a mensagem sobrevive a um restart do broker.
+		m.DeliveryMode = amqp.Persistent
+		m.ContentType = "application/json"
 		// mandatory faz o broker devolver uma mensagem que não tem fila para ir. Sem
-		// ele, ela seria confirmada e jogada fora: se alguém apagasse a fila, todo
-		// evento pareceria entregue.
-		dc, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, UsageExchange, "", true, false, amqp.Publishing{
-			// Persistente: a mensagem sobrevive a um restart do broker.
-			DeliveryMode: amqp.Persistent,
-			ContentType:  "application/json",
-			MessageId:    e.ID,
-			Timestamp:    e.CreatedAt,
-			Body:         body,
-		})
+		// ele, ela seria confirmada e jogada fora: se alguém apagasse a fila, toda
+		// mensagem pareceria entregue.
+		dc, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, p.exchange, "", true, false, m)
 		if err != nil {
 			p.reset()
 			return nil, fmt.Errorf("queue: publicando: %w", err)
 		}
-		sent = append(sent, pending{id: e.ID, confirm: dc})
+		sent = append(sent, pending{id: m.MessageId, confirm: dc})
 	}
 
 	var acked []string
@@ -128,14 +141,14 @@ func (p *Publisher) publishBatch(ctx context.Context, events []usage.Event) ([]s
 	switch {
 	case len(returned) > 0:
 		return confirmed, ErrUnroutable
-	case len(confirmed) < len(events):
+	case len(confirmed) < len(messages):
 		return confirmed, errors.New("queue: o broker recusou mensagens (nack)")
 	}
 	return confirmed, nil
 }
 
 // drainReturns esvazia o canal de devoluções sem esperar, e devolve os ids.
-func (p *Publisher) drainReturns() map[string]bool {
+func (p *sender) drainReturns() map[string]bool {
 	returned := map[string]bool{}
 	for {
 		select {
@@ -154,7 +167,7 @@ func (p *Publisher) drainReturns() map[string]bool {
 }
 
 // connect abre a conexão e o canal se eles não existirem ou tiverem caído.
-func (p *Publisher) connect() error {
+func (p *sender) connect() error {
 	if p.ch != nil && !p.ch.IsClosed() {
 		return nil
 	}
@@ -184,7 +197,7 @@ func (p *Publisher) connect() error {
 
 // reset descarta a conexão. Um canal com erro não pode ser reaproveitado no AMQP, e a
 // próxima publicação abre outro.
-func (p *Publisher) reset() {
+func (p *sender) reset() {
 	if p.conn != nil {
 		_ = p.conn.Close()
 	}
@@ -192,7 +205,7 @@ func (p *Publisher) reset() {
 }
 
 // Close fecha a conexão com o broker.
-func (p *Publisher) Close() error {
+func (p *sender) Close() error {
 	if p.conn == nil {
 		return nil
 	}

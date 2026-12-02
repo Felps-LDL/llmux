@@ -12,7 +12,7 @@ import (
 // girava para sempre. Este teste existe porque uma mutação travou a suíte, e a pilha
 // das goroutines mostrou o laço; o prazo faz ele falhar, em vez de travar também.
 func TestDrainReturnsParaComOCanalFechado(t *testing.T) {
-	p := &Publisher{returns: make(chan amqp.Return, 1)}
+	p := &sender{returns: make(chan amqp.Return, 1)}
 	p.returns <- amqp.Return{MessageId: "a"}
 	close(p.returns)
 

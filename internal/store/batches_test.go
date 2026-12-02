@@ -189,3 +189,90 @@ func TestCotaRenovaNaViradaDoDiaUTC(t *testing.T) {
 		})
 	}
 }
+
+// Verifica que um lote que não pôde ser publicado devolve a cota: o 503 manda repetir,
+// e as repetições gastariam a cota sem nada processado. E que falhar não atropela um
+// cancelamento, que conta.
+func TestLoteFalhoNaoContaNaCota(t *testing.T) {
+	reset(t)
+	s := store.New(pool)
+	key := newKey(t)
+	b, err := s.CreateBatch(t.Context(), key, newBatch(t, key, 10, 10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailBatch(t.Context(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetBatch(t.Context(), key, b.ID); err != nil || got.Status != "failed" || got.FailedAt == nil {
+		t.Errorf("GetBatch = (%+v, %v), want failed", got, err)
+	}
+	b, err = s.CreateBatch(t.Context(), key, newBatch(t, key, 10, 10))
+	if err != nil {
+		t.Fatalf("lote depois do falho: %v", err)
+	}
+	if _, err := s.CancelBatch(t.Context(), key, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailBatch(t.Context(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetBatch(t.Context(), key, b.ID); err != nil || got.Status != "cancelled" {
+		t.Errorf("GetBatch = (%+v, %v), want cancelled", got, err)
+	}
+}
+
+// Verifica as saídas do cancelamento: com uma linha em execução, o lote espera por ela;
+// sem nenhuma, termina na hora. Repetir não muda nada, um lote terminado não volta
+// atrás, e outra chave não o alcança.
+func TestCancelarLote(t *testing.T) {
+	reset(t)
+	s := store.New(pool)
+	key, other := newKey(t), newKey(t)
+	create := func() string {
+		t.Helper()
+		b, err := s.CreateBatch(t.Context(), key, newBatch(t, key, 3, 1000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b.ID
+	}
+	set := func(query, id string) {
+		t.Helper()
+		if _, err := pool.Exec(t.Context(), query, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	idle := create()
+	if _, err := s.CancelBatch(t.Context(), other, idle); !errors.Is(err, store.ErrBatchNotFound) {
+		t.Errorf("cancelar por outra chave: erro = %v", err)
+	}
+	// O erro não basta: o lote poderia ter sido cancelado antes de ele aparecer.
+	if b, err := s.GetBatch(t.Context(), key, idle); err != nil || b.Status != "in_progress" {
+		t.Errorf("depois da tentativa de outra chave = (%+v, %v), want in_progress", b, err)
+	}
+	if _, err := s.GetBatch(t.Context(), other, idle); !errors.Is(err, store.ErrBatchNotFound) {
+		t.Errorf("consultar por outra chave: erro = %v", err)
+	}
+	first, err := s.CancelBatch(t.Context(), key, idle)
+	if err != nil || first.Status != "cancelled" || first.CancelledAt == nil {
+		t.Errorf("sem linhas em execução = (%+v, %v), want cancelled", first, err)
+	}
+	if again, err := s.CancelBatch(t.Context(), key, idle); err != nil || !again.CancelledAt.Equal(*first.CancelledAt) {
+		t.Errorf("cancelar de novo = (%+v, %v), want o mesmo lote", again, err)
+	}
+
+	busy := create()
+	set(`UPDATE batch_lines SET status = (ARRAY['running','completed','failed'])[line_index + 1] WHERE batch_id = $1`, busy)
+	b, err := s.CancelBatch(t.Context(), key, busy)
+	if err != nil || b.Status != "cancelling" || b.CancelledAt != nil || b.CompletedLines != 1 || b.FailedLines != 1 {
+		t.Errorf("com uma linha em execução = (%+v, %v), want cancelling com 1 e 1", b, err)
+	}
+
+	finished := create()
+	set(`UPDATE batches SET status = 'completed' WHERE id = $1`, finished)
+	if _, err := s.CancelBatch(t.Context(), key, finished); !errors.Is(err, store.ErrBatchFinished) {
+		t.Errorf("lote terminado: erro = %v, want ErrBatchFinished", err)
+	}
+}

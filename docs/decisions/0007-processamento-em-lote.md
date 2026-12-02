@@ -96,6 +96,12 @@ minuto:
   novo às 00h01. Para conter custo é tolerável, porque a média diária se mantém.
 - **Um lote cancelado continua contando.** Se cancelar devolvesse a cota, criar e
   cancelar em laço a anularia. A mensagem de erro da API diz isso.
+- **Um lote `failed` não conta.** Ele só falha quando o broker não confirma as linhas, o
+  que o cliente não controla, e o `503` manda repetir: o SDK repete sozinho, e cada
+  tentativa gastaria a cota. Para isso continuar verdade, a publicação ignora a
+  desconexão do cliente: senão, criar e desconectar seria o mesmo furo de criar e
+  cancelar. As linhas que um worker já tiver começado antes da falha ficam fora da
+  cota, um excesso limitado a um lote por queda do broker.
 - **Acima da cota, a criação devolve `429`**, e nenhuma linha é gravada. A resposta leva
   `X-Should-Retry: false`, porque repetir não adianta até a virada do dia.
 
@@ -115,10 +121,10 @@ saída   = linhas × max_tokens × preço de saída
 entrada = linhas × tokens do prompt × preço de entrada
 ```
 
-**A entrada ainda não tem um teto útil.** `max_tokens` não a limita, e o único limite de
-uma linha é o do arquivo, 10 MB. As tentativas também multiplicam o pior caso: uma
-reentrega (decisão 3) ou um fallback pode cobrar a mesma linha de novo. Um limite de
-bytes por linha fecharia a entrada, e está no backlog.
+**A entrada é limitada por 64 KB por linha**, com uma folga: um token costuma ter vários
+bytes, mas nunca menos de um, fora os poucos tokens que o provedor acrescenta por
+mensagem. As tentativas multiplicam o pior caso: uma reentrega (decisão 3) ou um
+fallback pode cobrar a mesma linha de novo.
 
 **Trade-off aceito:** o lote ainda disputa o limite do *provedor* com o tráfego online.
 Uma prioridade de verdade exigiria um limite global por provedor, e fica no backlog.
@@ -142,10 +148,10 @@ Uma prioridade de verdade exigiria um limite global por provedor, e fica no back
   até `expires_at` vira `expired`.
 - **Cancelar** marca o lote como `cancelling`. Com uma mensagem por linha, as mensagens
   já enfileiradas continuam lá, e processá-las mesmo assim gastaria dinheiro num lote
-  cancelado. **A passagem para `running` da decisão 3 confere o estado do lote**, num
-  `UPDATE` só. Se o lote foi cancelado, nenhuma linha muda, e o worker dá o ack sem
-  chamar o provedor. A conferência custa zero leituras a mais, porque a escrita já
-  existia. O lote passa a `cancelled` quando as linhas em andamento terminam. A
+  cancelado. **A passagem para `running` da decisão 3 confere o estado do lote**, na
+  mesma transação, e o trava com `FOR SHARE`: sem a trava, o cancelamento poderia não
+  ver uma linha que está começando e dar o lote por cancelado com ela em execução. Se o lote foi cancelado, nenhuma linha muda, e o worker dá o ack sem
+  chamar o provedor. O lote passa a `cancelled` quando as linhas em andamento terminam. A
   escolha final é do componente 3.
 - **Cada lote pertence a uma chave.** Outra chave recebe `404`, e não `403`: um `403`
   confirmaria que o id existe.
@@ -185,5 +191,7 @@ Um teste com o SDK da OpenAI de verdade, apontado para o gateway:
   linhas com `attempts > 1`.
 - **Duas escritas por linha**, a de `running` e a de fechamento. É o preço de a
   cobrança dupla ser mensurável e de o cancelamento valer para as linhas já na fila.
+- **Um gateway que morre entre gravar o lote e publicar as linhas** deixa um lote em
+  andamento sem mensagens, que conta na cota. Ele só termina ao expirar, em 24 h.
 - **Uma fila nova, `llmux.batch`**, com a mesma topologia da fila de uso: quorum,
   dead-letter e limite de entregas. Ela entra no `llm_queue_depth`.

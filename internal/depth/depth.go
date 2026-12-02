@@ -1,4 +1,4 @@
-// Package depth mede o tamanho das filas do caminho de uso a intervalos regulares.
+// Package depth mede o tamanho das filas a intervalos regulares.
 package depth
 
 import (
@@ -44,8 +44,9 @@ func Poll(ctx context.Context, interval time.Duration, broker Broker, outbox Out
 func Once(ctx context.Context, broker Broker, outbox Outbox, m *telemetry.Metrics) {
 	if depths, err := broker.Depths(); err != nil {
 		slog.WarnContext(ctx, "lendo o tamanho das filas do broker", "error", err)
-		m.ForgetQueueDepth(queue.UsageQueue)
-		m.ForgetQueueDepth(queue.DeadLetterQueue)
+		for _, q := range queue.InspectedQueues {
+			m.ForgetQueueDepth(q)
+		}
 	} else {
 		for q, n := range depths {
 			m.SetQueueDepth(q, n)

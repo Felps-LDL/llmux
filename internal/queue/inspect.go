@@ -20,7 +20,10 @@ func NewInspector(url string) *Inspector {
 	return &Inspector{url: url}
 }
 
-// Depths devolve as mensagens prontas na fila de uso e na dead-letter. As que estão
+// InspectedQueues são as filas que o Inspector lê.
+var InspectedQueues = []string{UsageQueue, DeadLetterQueue, BatchQueue, BatchDeadLetterQueue}
+
+// Depths devolve as mensagens prontas em cada fila de InspectedQueues. As que estão
 // com um consumidor, sem ack, não entram: já estão sendo processadas, e o que importa
 // para escalar o worker é o trabalho que ainda nem começou.
 func (i *Inspector) Depths() (map[string]int, error) {
@@ -38,8 +41,8 @@ func (i *Inspector) Depths() (map[string]int, error) {
 		i.conn, i.ch = conn, ch
 	}
 
-	depths := make(map[string]int, 2)
-	for _, q := range []string{UsageQueue, DeadLetterQueue} {
+	depths := make(map[string]int, len(InspectedQueues))
+	for _, q := range InspectedQueues {
 		// Passivo: só pergunta, sem criar. Uma fila que não existe fecha o canal, e a
 		// próxima leitura abre outro.
 		info, err := i.ch.QueueDeclarePassive(q, true, false, false, false, nil)

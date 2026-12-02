@@ -284,6 +284,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	// com o broker e o Postgres ainda abertos.
 	defer usageEmitter.Close()
 
+	batchPublisher := queue.NewBatchPublisher(s.RabbitMQURL)
+	defer func() { _ = batchPublisher.Close() }()
+
 	// O medidor para com o ctx, no começo do desligamento. O Close da conexão espera ele
 	// sair: fechar com uma leitura em andamento é uma corrida pela mesma conexão. O
 	// cancelamento próprio cobre os retornos por erro, em que o ctx de fora segue vivo.
@@ -328,6 +331,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		Metrics: metrics,
 		Usage:   usageEmitter,
 		Files:   store.New(pool),
+
+		Batches:     store.New(pool),
+		BatchLines:  batchPublisher,
+		BatchLimits: api.BatchLimits{LinesPerDay: cfg.Batch.LinesPerDay, MaxTokensPerLine: cfg.Batch.MaxTokensPerLine},
 	}).Handler()
 
 	return serveAll(ctx, []listener{{ln, handler}, {mln, metrics.Handler()}})
