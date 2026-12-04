@@ -16,20 +16,16 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
-	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/Felps-LDL/llmux/internal/api"
 	"github.com/Felps-LDL/llmux/internal/cache"
-	"github.com/Felps-LDL/llmux/internal/config"
-	"github.com/Felps-LDL/llmux/internal/provider"
-	"github.com/Felps-LDL/llmux/internal/provider/anthropic"
-	"github.com/Felps-LDL/llmux/internal/provider/ollama"
-	"github.com/Felps-LDL/llmux/internal/provider/openai"
+	"github.com/Felps-LDL/llmux/internal/depth"
+	"github.com/Felps-LDL/llmux/internal/emitter"
+	"github.com/Felps-LDL/llmux/internal/queue"
 	"github.com/Felps-LDL/llmux/internal/ratelimit"
-	"github.com/Felps-LDL/llmux/internal/router"
 	"github.com/Felps-LDL/llmux/internal/store"
 	"github.com/Felps-LDL/llmux/internal/telemetry"
+	"github.com/Felps-LDL/llmux/internal/wiring"
 )
 
 const (
@@ -47,19 +43,16 @@ const (
 	// Tempo para os pedidos em andamento terminarem depois de um sinal de encerramento.
 	shutdownTimeout = 30 * time.Second
 
-	// Os mesmos nomes que os SDKs oficiais usam: quem já tem a chave no ambiente não
-	// precisa mudar nada. A chave nunca vai na config, que tem um exemplo versionado.
-	openAIKeyEnv    = "OPENAI_API_KEY"
-	anthropicKeyEnv = "ANTHROPIC_API_KEY"
-
 	databaseURLEnv = "LLMUX_DATABASE_URL"
 	redisURLEnv    = "LLMUX_REDIS_URL"
+	rabbitMQURLEnv = "LLMUX_RABBITMQ_URL"
+
+	// O mesmo intervalo de coleta do Prometheus no compose: ler mais vezes não daria
+	// dado novo a ninguém.
+	depthInterval = 5 * time.Second
 	// Prazo para alcançar o banco na subida: no compose, o healthcheck já garantiu
 	// que ele está pronto, então esperar mais só atrasaria um erro de configuração.
 	dbConnectTimeout = 10 * time.Second
-	// O mesmo limite da trava das migrations (store.Migrate): uma réplica pode
-	// esperar outra terminar de migrar.
-	migrateTimeout = 5 * time.Minute
 )
 
 type settings struct {
@@ -68,6 +61,7 @@ type settings struct {
 	ConfigPath  string
 	DatabaseURL string
 	RedisURL    string
+	RabbitMQURL string
 	LogLevel    string
 }
 
@@ -86,22 +80,9 @@ func loadSettings(getenv func(string) string) settings {
 	}
 	s.DatabaseURL = getenv(databaseURLEnv)
 	s.RedisURL = getenv(redisURLEnv)
+	s.RabbitMQURL = getenv(rabbitMQURLEnv)
 	s.LogLevel = getenv("LLMUX_LOG_LEVEL")
 	return s
-}
-
-// setupLogger troca o logger padrão do processo pelo JSON do gateway. É o padrão, e
-// não um logger passado de função em função, porque o request_id viaja no contexto:
-// qualquer camada chama slog.InfoContext e a linha sai com o id.
-func setupLogger(level string, w io.Writer) error {
-	var l slog.Level // o zero é Info
-	if level != "" {
-		if err := l.UnmarshalText([]byte(level)); err != nil {
-			return fmt.Errorf("LLMUX_LOG_LEVEL inválido (use debug, info, warn ou error): %w", err)
-		}
-	}
-	slog.SetDefault(telemetry.NewLogger(w, l))
-	return nil
 }
 
 // openRedis cria o cliente do rate limit. A variável ausente é erro de
@@ -125,104 +106,13 @@ func openRedis(redisURL string) (*redis.Client, error) {
 	return rdb, nil
 }
 
-// openStore conecta ao Postgres e aplica as migrations. Usa prazos próprios, e não
-// o ctx de run, que só significa "encerrar".
+// openStore abre o banco das chaves. Sem banco não há como verificar chaves, e um
+// gateway sem autenticação não deve subir por engano.
 func openStore(databaseURL string) (*pgxpool.Pool, error) {
-	// Sem banco não há como verificar chaves, e um gateway sem autenticação não
-	// deve subir por engano.
 	if databaseURL == "" {
 		return nil, fmt.Errorf("a variável %s é obrigatória", databaseURLEnv)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), dbConnectTimeout)
-	defer cancel()
-	pool, err := pgxpool.New(ctx, databaseURL)
-	if err != nil {
-		return nil, fmt.Errorf("configurando o banco: %w", err)
-	}
-	// pgxpool.New não conecta; sem o Ping, um banco fora do ar só apareceria no
-	// primeiro pedido.
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("conectando ao banco: %w", err)
-	}
-
-	migrateCtx, cancelMigrate := context.WithTimeout(context.Background(), migrateTimeout)
-	defer cancelMigrate()
-	if err := store.Migrate(migrateCtx, pool); err != nil {
-		pool.Close()
-		return nil, err
-	}
-	return pool, nil
-}
-
-// buildRouter cria um cliente por provedor e monta as rotas da config. Falha para
-// nome desconhecido ou chave ausente, porque um erro de configuração precisa
-// aparecer na subida, e não como um 502 em cada pedido.
-func buildRouter(cfg *config.Config, getenv func(string) string) (*router.Router, error) {
-	providers := make(map[string]provider.Provider, len(cfg.Providers))
-	for name, p := range cfg.Providers {
-		switch name {
-		case "ollama":
-			providers[name] = ollama.New(p.BaseURL, newProviderClient())
-		case "openai":
-			key, err := apiKey(getenv, name, openAIKeyEnv)
-			if err != nil {
-				return nil, err
-			}
-			providers[name] = openai.New(p.BaseURL, key, newProviderClient())
-		case "anthropic":
-			key, err := apiKey(getenv, name, anthropicKeyEnv)
-			if err != nil {
-				return nil, err
-			}
-			providers[name] = anthropic.New(p.BaseURL, key, newProviderClient())
-		default:
-			return nil, fmt.Errorf("provedor %q não é suportado", name)
-		}
-	}
-
-	routes := make(map[string][]router.Route, len(cfg.Models))
-	for model, modelRoutes := range cfg.Models {
-		for _, r := range modelRoutes {
-			routes[model] = append(routes[model], router.Route{Provider: providers[r.Provider], Model: r.Model})
-		}
-	}
-
-	return router.New(routes, cfg.AttemptTimeout, router.BreakerConfig{
-		Threshold: cfg.BreakerThreshold,
-		Cooldown:  cfg.BreakerCooldown,
-	}), nil
-}
-
-// newProviderClient cria o cliente HTTP dos adaptadores, com um span por chamada.
-// Sem Timeout, pelo motivo documentado nos adaptadores: o prazo vem do contexto.
-// O propagador vazio impede o traceparent de sair: os provedores são terceiros, e o
-// id do nosso trace não serve para eles e revela ids internos.
-func newProviderClient() *http.Client {
-	return &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport,
-		otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator()),
-	)}
-}
-
-// apiKey lê a chave de um provedor pago. Sem ela, o gateway não sobe: senão cada
-// pedido viraria um 502 por causa de um 401 visível só no log.
-func apiKey(getenv func(string) string, providerName, env string) (string, error) {
-	key := getenv(env)
-	if key == "" {
-		return "", fmt.Errorf("provedor %q precisa da variável %s", providerName, env)
-	}
-	return key, nil
-}
-
-func loadConfig(path string) (*config.Config, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("abrindo config: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	return config.Load(f)
+	return store.Open(databaseURL)
 }
 
 // serve atende até o ctx ser cancelado e então espera os pedidos em andamento.
@@ -256,7 +146,7 @@ func serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
 // argumentos sem o nome do programa.
 func run(ctx context.Context, args []string, getenv func(string) string, stdout io.Writer) error {
 	s := loadSettings(getenv)
-	if err := setupLogger(s.LogLevel, stdout); err != nil {
+	if err := telemetry.SetupLogger(s.LogLevel, stdout); err != nil {
 		return err
 	}
 	if len(args) > 0 && args[0] == "keys" {
@@ -277,11 +167,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		}
 	}()
 
-	cfg, err := loadConfig(s.ConfigPath)
+	cfg, err := wiring.LoadConfig(s.ConfigPath)
 	if err != nil {
 		return err
 	}
-	r, err := buildRouter(cfg, getenv)
+	r, err := wiring.BuildRouter(cfg, cfg.AttemptTimeout, getenv)
 	if err != nil {
 		return err
 	}
@@ -297,6 +187,40 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	defer func() { _ = rdb.Close() }()
 
 	metrics := telemetry.NewMetrics(r.CircuitStates)
+
+	// A variável ausente é erro de configuração; o broker fora do ar, não: é o caso que
+	// o ADR 0006 trata, e o emissor manda os eventos para a contingência.
+	if s.RabbitMQURL == "" {
+		return fmt.Errorf("a variável %s é obrigatória", rabbitMQURLEnv)
+	}
+	publisher := queue.NewPublisher(s.RabbitMQURL)
+	defer func() { _ = publisher.Close() }()
+	usageEmitter := emitter.New(publisher, store.New(pool), metrics, emitter.DefaultOptions())
+	go usageEmitter.Run()
+	// Os defer rodam na ordem inversa: este roda antes do Close do publicador e do
+	// pool, registrados antes. Quando ele roda, o servidor HTTP já terminou os pedidos
+	// em andamento (etapa 1 do ADR 0006), e o emissor esvazia o buffer (etapas 2 e 3)
+	// com o broker e o Postgres ainda abertos.
+	defer usageEmitter.Close()
+
+	batchPublisher := queue.NewBatchPublisher(s.RabbitMQURL)
+	defer func() { _ = batchPublisher.Close() }()
+
+	// O medidor para com o ctx, no começo do desligamento. O Close da conexão espera ele
+	// sair: fechar com uma leitura em andamento é uma corrida pela mesma conexão. O
+	// cancelamento próprio cobre os retornos por erro, em que o ctx de fora segue vivo.
+	inspector := queue.NewInspector(s.RabbitMQURL)
+	pollCtx, stopPoll := context.WithCancel(ctx)
+	pollDone := make(chan struct{})
+	go func() {
+		defer close(pollDone)
+		depth.Poll(pollCtx, depthInterval, inspector, store.New(pool), metrics)
+	}()
+	defer func() {
+		stopPoll()
+		<-pollDone
+		_ = inspector.Close()
+	}()
 
 	// As portas são abertas antes de anunciar os endereços, para uma porta ocupada ser
 	// um erro na subida. Usa context.Background porque o ctx só significa "encerrar".
@@ -324,6 +248,12 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		// um segundo Redis seria mais uma peça para operar sem ganho.
 		Cache:   cache.New(rdb, cfg.CacheTTL),
 		Metrics: metrics,
+		Usage:   usageEmitter,
+		Files:   store.New(pool),
+
+		Batches:     store.New(pool),
+		BatchLines:  batchPublisher,
+		BatchLimits: api.BatchLimits{LinesPerDay: cfg.Batch.LinesPerDay, MaxTokensPerLine: cfg.Batch.MaxTokensPerLine},
 	}).Handler()
 
 	return serveAll(ctx, []listener{{ln, handler}, {mln, metrics.Handler()}})
@@ -356,7 +286,7 @@ func serveAll(ctx context.Context, listeners []listener) error {
 	return errors.Join(failures...)
 }
 
-const keysUsage = "uso: gateway keys create -name NOME [-rpm N] [-tpm N] | gateway keys revoke -id ID"
+const keysUsage = "uso: gateway keys create -name NOME [-rpm N] [-tpm N] [-batch-lines N] [-batch-max-tokens N] | gateway keys revoke -id ID"
 
 // runKeys administra chaves pela linha de comando. Criar uma chave é raro e feito
 // por quem opera o gateway, e uma interface de administração está fora de escopo.
@@ -371,6 +301,8 @@ func runKeys(args []string, s settings, stdout io.Writer) error {
 	id := fs.Int64("id", 0, "id da chave a revogar")
 	rpm := fs.Int("rpm", 0, "pedidos por minuto; 0 usa o padrão da config")
 	tpm := fs.Int("tpm", 0, "tokens por minuto; 0 usa o padrão da config")
+	batchLines := fs.Int("batch-lines", 0, "linhas de lote por dia UTC; 0 usa o padrão da config")
+	batchMaxTokens := fs.Int("batch-max-tokens", 0, "max_tokens máximo por linha de lote; 0 usa o padrão da config")
 	// As flags são lidas antes de abrir o banco, para um erro de uso não precisar
 	// de um Postgres de pé.
 	if err := fs.Parse(args[1:]); err != nil {
@@ -396,7 +328,10 @@ func runKeys(args []string, s settings, stdout io.Writer) error {
 	defer cancel()
 
 	if args[0] == "create" {
-		secret, key, err := st.CreateKey(ctx, *name, store.Limits{RequestsPerMinute: *rpm, TokensPerMinute: *tpm})
+		secret, key, err := st.CreateKey(ctx, *name, store.Limits{
+			RequestsPerMinute: *rpm, TokensPerMinute: *tpm,
+			BatchLinesPerDay: *batchLines, BatchMaxTokensPerLine: *batchMaxTokens,
+		})
 		if err != nil {
 			return err
 		}

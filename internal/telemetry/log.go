@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 
@@ -59,4 +60,18 @@ func (h contextHandler) WithGroup(name string) slog.Handler {
 // regular.
 func NewLogger(w io.Writer, level slog.Level) *slog.Logger {
 	return slog.New(contextHandler{slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})})
+}
+
+// SetupLogger troca o logger padrão do processo pelo JSON de NewLogger. É o padrão, e
+// não um logger passado de função em função, porque o request_id viaja no contexto:
+// qualquer camada chama slog.InfoContext e a linha sai com o id. level vazio é Info.
+func SetupLogger(level string, w io.Writer) error {
+	var l slog.Level
+	if level != "" {
+		if err := l.UnmarshalText([]byte(level)); err != nil {
+			return fmt.Errorf("LLMUX_LOG_LEVEL inválido (use debug, info, warn ou error): %w", err)
+		}
+	}
+	slog.SetDefault(NewLogger(w, l))
+	return nil
 }

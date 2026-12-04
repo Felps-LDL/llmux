@@ -79,8 +79,9 @@ func connect(ctx context.Context, database string) (*pgxpool.Pool, error) {
 // para um teste que falhou no meio não estragar o seguinte.
 func reset(t *testing.T) {
 	t.Helper()
-	if _, err := pool.Exec(t.Context(), `TRUNCATE api_keys RESTART IDENTITY`); err != nil {
-		t.Fatalf("limpando api_keys: %v", err)
+	// usage_events aponta para api_keys, então as duas são limpas juntas.
+	if _, err := pool.Exec(t.Context(), `TRUNCATE usage_events, usage_outbox, batch_lines, batches, files, api_keys RESTART IDENTITY`); err != nil {
+		t.Fatalf("limpando as tabelas: %v", err)
 	}
 }
 

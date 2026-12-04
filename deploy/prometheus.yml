@@ -8,3 +8,7 @@ scrape_configs:
   - job_name: llmux
     static_configs:
       - targets: ["gateway:2112"]
+
+  - job_name: llmux-worker
+    static_configs:
+      - targets: ["worker:2113"]

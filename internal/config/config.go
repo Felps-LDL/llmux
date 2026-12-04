@@ -28,12 +28,27 @@ type RateLimit struct {
 	TokensPerMinute   int `json:"tokens_per_minute"`
 }
 
+// Batch são os limites de lote das chaves que não têm limites próprios (ADR 0007).
+type Batch struct {
+	LinesPerDay      int
+	MaxTokensPerLine int
+	// AttemptTimeout é o prazo de cada tentativa no lote, onde ninguém espera a
+	// resposta na hora.
+	AttemptTimeout time.Duration
+}
+
+// maxBatchLineTime é quanto uma linha pode levar em todas as rotas. Com 30 minutos, o
+// RabbitMQ tira a mensagem do worker no meio da chamada, que seria refeita e paga de
+// novo; a diferença é a folga para gravar o resultado.
+const maxBatchLineTime = 25 * time.Minute
+
 // Config é a configuração já validada.
 type Config struct {
 	AttemptTimeout   time.Duration
 	BreakerThreshold int
 	BreakerCooldown  time.Duration
 	RateLimit        RateLimit
+	Batch            Batch
 	CacheTTL         time.Duration
 	Providers        map[string]Provider
 	Models           map[string][]Route
@@ -73,7 +88,12 @@ type rawConfig struct {
 		Cooldown  duration `json:"cooldown"`
 	} `json:"breaker"`
 	RateLimit RateLimit `json:"rate_limit"`
-	Cache     struct {
+	Batch     struct {
+		LinesPerDay      int      `json:"lines_per_day"`
+		MaxTokensPerLine int      `json:"max_tokens_per_line"`
+		AttemptTimeout   duration `json:"attempt_timeout"`
+	} `json:"batch"`
+	Cache struct {
 		TTL duration `json:"ttl"`
 	} `json:"cache"`
 	Providers map[string]Provider `json:"providers"`
@@ -115,6 +135,11 @@ func Load(r io.Reader) (*Config, error) {
 		problems = append(problems, errors.New("rate_limit precisa de requests_per_minute e tokens_per_minute positivos"))
 	}
 
+	// Sem padrão, o lote de uma chave sem limites próprios não teria teto.
+	if raw.Batch.LinesPerDay <= 0 || raw.Batch.MaxTokensPerLine <= 0 || raw.Batch.AttemptTimeout <= 0 {
+		problems = append(problems, errors.New("batch precisa de lines_per_day, max_tokens_per_line e attempt_timeout positivos"))
+	}
+
 	// Sem prazo, uma resposta ficaria no cache para sempre, mesmo depois de o
 	// provedor atualizar o modelo.
 	if raw.Cache.TTL <= 0 {
@@ -152,6 +177,9 @@ func Load(r io.Reader) (*Config, error) {
 		if len(routes) == 0 {
 			problems = append(problems, fmt.Errorf("modelo %q não tem rotas", name))
 		}
+		if total := time.Duration(len(routes)) * time.Duration(raw.Batch.AttemptTimeout); total > maxBatchLineTime {
+			problems = append(problems, fmt.Errorf("modelo %q: batch.attempt_timeout vezes as rotas dá %v, acima de %v", name, total, maxBatchLineTime))
+		}
 		for _, route := range routes {
 			if route.Provider == "" || route.Model == "" {
 				problems = append(problems, fmt.Errorf("modelo %q tem rota sem provider ou model", name))
@@ -177,9 +205,14 @@ func Load(r io.Reader) (*Config, error) {
 		BreakerThreshold: raw.Breaker.Threshold,
 		BreakerCooldown:  time.Duration(raw.Breaker.Cooldown),
 		RateLimit:        raw.RateLimit,
-		CacheTTL:         time.Duration(raw.Cache.TTL),
-		Providers:        raw.Providers,
-		Models:           raw.Models,
-		Prices:           prices,
+		Batch: Batch{
+			LinesPerDay:      raw.Batch.LinesPerDay,
+			MaxTokensPerLine: raw.Batch.MaxTokensPerLine,
+			AttemptTimeout:   time.Duration(raw.Batch.AttemptTimeout),
+		},
+		CacheTTL:  time.Duration(raw.Cache.TTL),
+		Providers: raw.Providers,
+		Models:    raw.Models,
+		Prices:    prices,
 	}, nil
 }

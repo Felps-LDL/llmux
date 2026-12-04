@@ -3,14 +3,15 @@ TAG   ?= dev
 # O Postgres do docker-compose, para make run; sobrescreva pelo ambiente.
 LLMUX_DATABASE_URL ?= postgres://llmux:llmux@localhost:5432/llmux?sslmode=disable
 LLMUX_REDIS_URL ?= redis://localhost:6379/0
+LLMUX_RABBITMQ_URL ?= amqp://llmux:llmux@localhost:5672/
 
-.PHONY: all build test lint run docker-build up down clean
+.PHONY: all build test lint run run-worker docker-build up down clean
 
 # all é o primeiro alvo para que `make` sem argumento rode o mesmo que o CI.
 all: lint test build
 
 build:
-	go build -o bin/gateway ./cmd/gateway
+	go build -o bin/ ./cmd/gateway ./cmd/worker
 
 test:
 	go test -race -coverprofile=coverage.out ./...
@@ -19,7 +20,10 @@ lint:
 	golangci-lint run
 
 run:
-	LLMUX_DATABASE_URL='$(LLMUX_DATABASE_URL)' LLMUX_REDIS_URL='$(LLMUX_REDIS_URL)' go run ./cmd/gateway
+	LLMUX_DATABASE_URL='$(LLMUX_DATABASE_URL)' LLMUX_REDIS_URL='$(LLMUX_REDIS_URL)' LLMUX_RABBITMQ_URL='$(LLMUX_RABBITMQ_URL)' go run ./cmd/gateway
+
+run-worker:
+	LLMUX_DATABASE_URL='$(LLMUX_DATABASE_URL)' LLMUX_RABBITMQ_URL='$(LLMUX_RABBITMQ_URL)' go run ./cmd/worker
 
 docker-build:
 	docker build -t $(IMAGE):$(TAG) .

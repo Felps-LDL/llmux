@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/Felps-LDL/llmux/internal/cache"
 	"github.com/Felps-LDL/llmux/internal/provider"
@@ -38,6 +39,11 @@ type Server struct {
 	defaultLimits ratelimit.Limits
 	cache         ResponseCache
 	metrics       *telemetry.Metrics
+	usage         UsageSink
+	files         FileStore
+	batches       BatchStore
+	batchLines    LinePublisher
+	batchLimits   BatchLimits
 }
 
 // Options são as dependências do Server. Uma struct, e não argumentos, porque
@@ -54,11 +60,19 @@ type Options struct {
 	Cache ResponseCache
 	// Metrics nil não mede nada.
 	Metrics *telemetry.Metrics
+	// Usage nil não registra o uso.
+	Usage UsageSink
+	// Files nil desliga as rotas de arquivos.
+	Files FileStore
+	// Batches nil desliga as rotas de lotes, que também precisam de Files e BatchLines.
+	Batches     BatchStore
+	BatchLines  LinePublisher
+	BatchLimits BatchLimits
 }
 
 // New cria um Server.
 func New(o Options) *Server {
-	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics}
+	return &Server{router: o.Router, prices: o.Prices, keys: o.Keys, limiter: o.Limiter, defaultLimits: o.DefaultLimits, cache: o.Cache, metrics: o.Metrics, usage: o.Usage, files: o.Files, batches: o.Batches, batchLines: o.BatchLines, batchLimits: o.BatchLimits}
 }
 
 // Handler devolve o http.Handler com as rotas da API.
@@ -70,8 +84,18 @@ func (s *Server) Handler() http.Handler {
 	// Num grupo, para toda rota nova sob /v1 nascer protegida, em vez de depender
 	// de alguém lembrar do middleware.
 	r.Group(func(r chi.Router) {
-		r.Use(s.authenticate)
+		r.Use(nameSpan, s.authenticate)
 		r.Post(chatPath, s.chatCompletions)
+		if s.files != nil {
+			r.Post("/v1/files", s.uploadFile)
+			r.Get("/v1/files/{id}", s.getFile)
+			r.Get("/v1/files/{id}/content", s.fileContent)
+		}
+		if s.files != nil && s.batches != nil && s.batchLines != nil {
+			r.Post("/v1/batches", s.createBatch)
+			r.Get("/v1/batches/{id}", s.getBatch)
+			r.Post("/v1/batches/{id}/cancel", s.cancelBatch)
+		}
 	})
 	// Por fora de tudo, para o id, o access log e a autenticação ficarem dentro do
 	// trace. O traceparent de quem chama é lido aqui.
@@ -80,13 +104,23 @@ func (s *Server) Handler() http.Handler {
 
 const chatPath = "/v1/chat/completions"
 
-// spanName dá nome ao span do pedido. As ferramentas de trace agrupam por nome, e o
-// caminho cru criaria um nome por URL inventada: só as rotas conhecidas dão nome.
+// spanName dá o nome inicial ao span do pedido. As ferramentas de trace agrupam por
+// nome, e o caminho cru criaria um nome por URL inventada (/v1/files/file-abc...).
+// Quando o chi encontra a rota, nameSpan troca este nome pelo padrão dela.
 func spanName(_ string, r *http.Request) string {
-	if r.URL.Path == chatPath {
-		return r.Method + " " + chatPath
-	}
 	return r.Method + " rota desconhecida"
+}
+
+// nameSpan renomeia o span com o padrão da rota (GET /v1/files/{id}), e não com uma
+// lista mantida à mão: uma rota nova já nasce com o nome certo. Renomeia depois do
+// handler, quando o chi já montou o padrão inteiro.
+func nameSpan(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if pattern := chi.RouteContext(r.Context()).RoutePattern(); pattern != "" {
+			trace.SpanFromContext(r.Context()).SetName(r.Method + " " + pattern)
+		}
+	})
 }
 
 type chatMessage struct {
@@ -191,6 +225,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Llmux-Provider", entry.Provider)
 			info.provider = entry.Provider
 			writeCompletion(w, in.Model, entry.Response)
+			s.emitUsage(r.Context(), in.Model, entry.Provider, entry.Model, entry.Response.Usage, 0, true)
 			return
 		}
 		info.setCache(w, "miss")
@@ -207,10 +242,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	rsv.settle(r.Context(), res.Response.Usage.PromptTokens+res.Response.Usage.CompletionTokens)
 
-	s.recordUsage(r.Context(), w, res.Provider, res.Model, res.Response.Usage)
+	cost := s.recordUsage(r.Context(), w, res.Provider, res.Model, res.Response.Usage)
 	w.Header().Set("X-Llmux-Provider", res.Provider)
 	info.provider = res.Provider
 	writeCompletion(w, in.Model, *res.Response)
+	s.emitUsage(r.Context(), in.Model, res.Provider, res.Model, res.Response.Usage, cost, false)
 
 	// Depois de responder: o cliente não precisa esperar a gravação.
 	if cacheable {
@@ -218,11 +254,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// writeCompletion escreve uma resposta no formato da OpenAI. É a mesma para uma
-// resposta do provedor e para um acerto do cache: duas cópias divergiriam.
 func writeCompletion(w http.ResponseWriter, model string, resp provider.ChatResponse) {
+	writeJSON(w, http.StatusOK, newCompletion(model, resp))
+}
+
+// newCompletion monta uma resposta no formato da OpenAI. É a mesma para uma resposta
+// do provedor, um acerto do cache e uma linha de lote: cópias divergiriam.
+func newCompletion(model string, resp provider.ChatResponse) chatResponse {
 	u := resp.Usage
-	writeJSON(w, http.StatusOK, chatResponse{
+	return chatResponse{
 		ID:      "chatcmpl-" + rand.Text(),
 		Object:  "chat.completion",
 		Created: time.Now().Unix(),
@@ -238,21 +278,22 @@ func writeCompletion(w http.ResponseWriter, model string, resp provider.ChatResp
 			CompletionTokens: u.CompletionTokens,
 			TotalTokens:      u.PromptTokens + u.CompletionTokens,
 		},
-	})
+	}
 }
 
 // recordUsage põe o custo no cabeçalho de custo (no streaming, ele vai como trailer,
 // declarado antes do corpo) e mede os tokens e o custo. O provedor já respondeu e
 // cobrou: um erro de preço não pode custar a resposta ao cliente. A carga da config
 // impede que isso aconteça em produção.
-func (s *Server) recordUsage(ctx context.Context, w http.ResponseWriter, providerName, model string, u provider.Usage) {
+func (s *Server) recordUsage(ctx context.Context, w http.ResponseWriter, providerName, model string, u provider.Usage) int64 {
 	cost, err := s.prices.Cost(providerName, model, u)
 	if err != nil {
 		slog.ErrorContext(ctx, "calculando custo", "error", err)
-		return
+		return 0
 	}
 	w.Header().Set(costHeader, strconv.FormatInt(int64(cost), 10))
 	s.metrics.ObserveUsage(providerName, model, keyFrom(ctx).ID, u.PromptTokens, u.CompletionTokens, int64(cost))
+	return int64(cost)
 }
 
 func toProviderRequest(in chatRequest) (provider.ChatRequest, error) {

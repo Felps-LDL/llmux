@@ -256,7 +256,7 @@
             "uid": "prometheus"
           },
           "expr": "llm_circuit_state",
-          "legendFormat": "{{provider}}"
+          "legendFormat": "{{job}} {{provider}}"
         }
       ],
       "fieldConfig": {
