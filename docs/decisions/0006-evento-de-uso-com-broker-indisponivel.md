@@ -122,3 +122,9 @@ reentrega ser um sucesso, e não uma violação de integridade mandada à dead-l
   testes, inclusive com o broker derrubado de propósito.
 - **O tamanho do buffer é um compromisso.** Maior segura uma queda mais longa sem tocar
   no banco, mas perde mais numa morte abrupta.
+- **O worker de uso consome com prefetch 1.** A primeira versão usava 20. Quando o worker
+  cai, toda mensagem sem ack ganha uma entrega, e não só a que o derrubou: medido no
+  RabbitMQ 4.4, sete quedas com prefetch 20 mandaram 10 de 10 mensagens para a
+  dead-letter, e com prefetch 1, uma. Um worker reiniciando por falta de memória tinha o
+  mesmo efeito. O preço, com um handler de 1 ms: 210 mensagens/s por worker, em vez de
+  665. Acima disso, sobem réplicas.

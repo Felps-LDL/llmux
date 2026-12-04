@@ -337,3 +337,43 @@ func TestInspectorLeOTamanhoDasFilasEReconecta(t *testing.T) {
 		t.Fatalf("primeira leitura depois da queda = (%v, %v), want 3 na fila de uso", d, err)
 	}
 }
+
+// Verifica que uma mensagem que derruba o worker não leva as vizinhas: com o prefetch de
+// produção, só ela está sem ack na queda. O teste acima usa uma mensagem só, e passava
+// com um prefetch de 20, que mandava todas para a dead-letter.
+func TestMensagemQueDerrubaOWorkerNaoLevaAsVizinhas(t *testing.T) {
+	ch := channel(t)
+	for range 10 {
+		publishEvent(t, ch, newEvent())
+	}
+	waitFor(t, "as 10 na fila", func() bool { return ready(t, ch, queue.UsageQueue) == 10 })
+
+	for range queue.DeliveryLimit + 1 {
+		conn, err := amqp.Dial(brokerURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := conn.Channel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Qos(queue.DefaultConsumerOptions().Prefetch, 0, false); err != nil {
+			t.Fatal(err)
+		}
+		deliveries, err := c.Consume(queue.UsageQueue, "", false, false, false, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-deliveries
+		// Tempo para o broker entregar também o resto do prefetch, se houver.
+		time.Sleep(300 * time.Millisecond)
+		_ = conn.Close()
+		waitFor(t, "as mensagens de volta", func() bool {
+			return ready(t, ch, queue.UsageQueue)+ready(t, ch, queue.DeadLetterQueue) == 10
+		})
+	}
+	waitFor(t, "a ruim na dead-letter", func() bool { return ready(t, ch, queue.DeadLetterQueue) >= 1 })
+	if dl, left := ready(t, ch, queue.DeadLetterQueue), ready(t, ch, queue.UsageQueue); dl != 1 || left != 9 {
+		t.Errorf("dead-letter = %d e fila = %d, want 1 e 9", dl, left)
+	}
+}

@@ -50,11 +50,14 @@ existe; nenhum entra sem passar pela fase em andamento.
 - **Fase 5: o HPA do worker lê `max by (queue) (llm_queue_depth{queue="llmux.usage"})`.**
   `max`, e não `sum`: cada réplica do gateway informa o mesmo número. Precisa de um
   adaptador de métricas externas (prometheus-adapter ou KEDA), uma decisão da Fase 5.
+- **Republicar o que está na dead-letter.** Hoje só à mão, pela interface do RabbitMQ.
+  Origem: ADR 0006.
 - **Alertas sobre as filas.** Dead-letter acima de zero (alguém precisa olhar) e
   contingência acima de zero por mais de alguns minutos com o broker no ar (a drenagem
   parou). Hoje as séries existem, mas não há Alertmanager no compose. Origem: Fase 4.
-- **Gravação em lote no worker.** Hoje é um `INSERT` por mensagem; com prefetch de 20,
-  dá para juntar um lote e dar ack em todas depois de um `INSERT` só. Só vale medir
+- **Gravação em lote no worker.** Hoje é um `INSERT` por mensagem; e o worker usa
+  prefetch 1. Juntar um lote exige um prefetch maior, e com ele as vizinhas de uma mensagem
+  ruim vão junto para a dead-letter (ADR 0006). Só vale medir
   quando a fila não esvaziar com algumas réplicas. Origem: Fase 4.
 
 ## Lotes
@@ -74,6 +77,10 @@ existe; nenhum entra sem passar pela fase em andamento.
 - **Limite global por provedor, com prioridade para o tráfego online.** O lote não usa
   o balde por chave, mas ainda disputa o limite do próprio provedor com quem está
   esperando uma resposta. Origem: ADR 0007.
+- **Limitar os uploads.** Um arquivo de até 10 MB fica inteiro na memória enquanto chega,
+  sem limite de uploads simultâneos, sem prazo de leitura do corpo e sem rate limit: 50
+  clientes lentos ocupariam perto de 1 GB (estimado). Um semáforo, um prazo e a gravação
+  em blocos. Origem: revisão da Fase 4.
 - **Listar e apagar arquivos (`GET /v1/files`, `DELETE /v1/files/{id}`) e uma retenção
   para arquivos e lotes.** Hoje o conteúdo fica no Postgres para sempre. Origem:
   ADR 0007.

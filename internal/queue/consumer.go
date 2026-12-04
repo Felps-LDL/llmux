@@ -64,7 +64,10 @@ type ConsumerOptions struct {
 // DefaultConsumerOptions são os valores de produção.
 func DefaultConsumerOptions() ConsumerOptions {
 	return ConsumerOptions{
-		Prefetch:     20,
+		// Quando o worker cai, toda mensagem sem ack ganha uma entrega, e não só a que o
+		// derrubou: com 20, uma mensagem ruim levava 19 boas para a dead-letter. O
+		// preço é vazão, 210 em vez de 665 mensagens/s com um handler de 1 ms (ADR 0006).
+		Prefetch:     1,
 		MinRetry:     time.Second,
 		MaxRetry:     30 * time.Second,
 		MinReconnect: time.Second,
@@ -201,8 +204,8 @@ func (c *Consumer) handle(ctx context.Context, d amqp.Delivery) {
 	default:
 		c.retry = min(max(2*c.retry, c.opts.MinRetry), c.opts.MaxRetry)
 		slog.WarnContext(ctx, "falha temporária, devolvendo à fila", "error", err, "message_id", d.MessageId, "espera", c.retry)
-		// A mensagem fica segura (sem ack) durante a espera, e as outras do prefetch
-		// também esperam: com o Postgres fora, todas falhariam do mesmo jeito.
+		// A mensagem fica segura (sem ack) durante a espera, e o
+		// consumidor também espera: com o Postgres fora, as seguintes falhariam igual.
 		select {
 		case <-ctx.Done():
 		case <-time.After(c.retry):

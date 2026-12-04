@@ -83,7 +83,6 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 	// atrasa o consumo até ele voltar.
 	consumers := []*queue.Consumer{queue.NewConsumer(rabbitMQURL, worker.NewHandler(st), queue.DefaultConsumerOptions())}
 	batchOpts := queue.DefaultConsumerOptions()
-	batchOpts.Prefetch = 1
 	batchOpts.HandlerTimeout = batchTimeout(cfg)
 	handler := worker.NewBatchHandler(worker.BatchOptions{
 		Store: st, Router: r, Prices: cfg.Prices, Metrics: metrics,
