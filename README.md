@@ -257,6 +257,7 @@ Cada decisão relevante tem um ADR em [`docs/decisions/`](docs/decisions/).
 - [0005 — Observabilidade com os três sinais ligados pelo contexto](docs/decisions/0005-observabilidade-com-tres-sinais.md)
 - [0006 — O evento de uso quando o broker está indisponível](docs/decisions/0006-evento-de-uso-com-broker-indisponivel.md)
 - [0007 — Processamento em lote](docs/decisions/0007-processamento-em-lote.md)
+- [0008 — Kubernetes e escala pela fila](docs/decisions/0008-kubernetes-e-escala-pela-fila.md)
 
 ## Custo
 

@@ -47,9 +47,6 @@ existe; nenhum entra sem passar pela fase em andamento.
   desligamento é de 45 s (30 de pedidos em andamento, 10 de dreno no broker e 5 de
   contingência). Com o padrão de 30 s, o `SIGKILL` cortaria o dreno. Origem: Fase 4,
   ADR 0006.
-- **Fase 5: o HPA do worker lê `max by (queue) (llm_queue_depth{queue="llmux.usage"})`.**
-  `max`, e não `sum`: cada réplica do gateway informa o mesmo número. Precisa de um
-  adaptador de métricas externas (prometheus-adapter ou KEDA), uma decisão da Fase 5.
 - **Republicar o que está na dead-letter.** Hoje só à mão, pela interface do RabbitMQ.
   Origem: ADR 0006.
 - **Alertas sobre as filas.** Dead-letter acima de zero (alguém precisa olhar) e
