@@ -18,10 +18,11 @@ testes automatizados, CI/CD, observabilidade, Kubernetes, mensageria.
 
 ## Estado atual
 
-Fase: **4** concluída na branch `fase-4`, aguardando o PR; a próxima é a **5**
-Última coisa concluída: Fase 4 (fila de uso e worker no RabbitMQ, contingência no Postgres,
-`/v1/files` e `/v1/batches`, `llm_queue_depth`, ADRs 0006 e 0007, testes de aceitação com
-broker derrubado e worker morto). Fechamento feito por revisão escrita.
+Fase: **5** (iniciada na branch `fase-5`; primeira decisão: como o HPA lê a fila)
+Última coisa concluída: Fase 4 fechada no PR #5 (fila de uso e worker no RabbitMQ,
+contingência no Postgres, `/v1/files` e `/v1/batches`, `llm_queue_depth`, ADRs 0006 e 0007,
+testes de aceitação com broker derrubado e worker morto). CI verde. Por decisão do Felipe,
+também na Fase 5 Claude escreve o código e as mensagens de commit; ele revisa.
 
 > Mantenha estas duas linhas atualizadas ao fim de cada sessão.
 

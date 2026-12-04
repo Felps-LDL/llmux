@@ -108,9 +108,13 @@ reentrega ser um sucesso, e não uma violação de integridade mandada à dead-l
 
 ## Consequências
 
-- **Perda possível, e medida:** os eventos no buffer numa morte abrupta do gateway
-  (`kill -9`, falta de memória), e os que falharem também na gravação da contingência.
-  Cada evento perdido incrementa um contador, para um alerta.
+- **Perda possível, medida só em parte:** os eventos que falham também na gravação da
+  contingência incrementam um contador, para um alerta. Os que estão no buffer numa
+  morte abrupta do gateway (`kill -9`, falta de memória) somem sem contagem: quem
+  contaria morreu junto.
+
+  *Correção feita na Fase 5:* a primeira versão dizia que todo evento perdido
+  incrementava o contador.
 - **Entrega pelo menos uma vez (*at-least-once*), nunca "exatamente uma vez".** Um evento
   pode ser publicado duas vezes (a confirmação se perdeu, mas a mensagem chegou) ou
   entregue duas vezes (o worker gravou e morreu antes do ack). O consumidor idempotente
