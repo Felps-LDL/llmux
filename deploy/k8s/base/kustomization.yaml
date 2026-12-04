@@ -1,0 +1,8 @@
+# A aplicação, sem ambiente. O overlay fornece o ConfigMap llmux-config, o Secret llmux-urls
+# e, com provedores pagos, o Secret provider-keys.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - gateway.yaml
+  - worker-usage.yaml
+  - worker-batch.yaml

@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  # O Service headless devolve o endereço de cada pod: um Service comum entregaria uma
+  # réplica ao acaso a cada coleta (ADR 0008).
+  - job_name: llmux
+    dns_sd_configs:
+      - {names: [gateway-metrics.llmux.svc.cluster.local], type: A, port: 2112, refresh_interval: 5s}
+  - job_name: llmux-worker
+    dns_sd_configs:
+      - {names: [worker-metrics.llmux.svc.cluster.local], type: A, port: 2113, refresh_interval: 5s}

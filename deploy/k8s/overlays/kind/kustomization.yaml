@@ -2,15 +2,18 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: llmux
 resources:
-  - namespace.yaml
-  - postgres.yaml
-  - rabbitmq.yaml
-  - redis.yaml
-  - fakeollama.yaml
-# Valores de desenvolvimento, os mesmos do compose. O nome ganha um hash do conteúdo:
-# trocar uma senha muda o nome e reinicia quem a usa.
+  - ../../base
+  - deps
+  - prometheus.yaml
+configMapGenerator:
+  - name: llmux-config
+    files: [config.json=config.kind.json]
+  - name: prometheus-config
+    files: [prometheus.yml]
+# Os endereços levam a senha, e por isso são segredos. Os de desenvolvimento, do compose.
 secretGenerator:
-  - name: passwords
+  - name: llmux-urls
     literals:
-      - postgres=llmux
-      - rabbitmq=llmux
+      - database=postgres://llmux:llmux@postgres:5432/llmux?sslmode=disable
+      - rabbitmq=amqp://llmux:llmux@rabbitmq:5672/
+      - redis=redis://redis:6379/0

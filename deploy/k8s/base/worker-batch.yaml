@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-batch
+spec:
+  # Fixo: cada réplica faz 4 chamadas simultâneas aos provedores. Aumentar é decisão de
+  # quem conhece o limite deles, e não do autoscaler (ADR 0008).
+  replicas: 1
+  strategy:
+    # O padrão criaria o pod novo com o velho ainda terminando, e seriam 8 chamadas.
+    type: Recreate
+  selector:
+    matchLabels: {app: worker-batch}
+  template:
+    metadata:
+      labels: {app: worker-batch, component: worker}
+    spec:
+      enableServiceLinks: false
+      # Nenhum dos processos fala com a API do Kubernetes.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # O número do usuário nonroot da distroless.
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      # A linha em mãos: 5 min da tentativa (uma rota), 10 s de folga e 30 s para gravar. Um
+      # SIGKILL antes disso paga a chamada de novo (ADR 0007).
+      terminationGracePeriodSeconds: 350
+      containers:
+        - name: worker
+          image: llmux-gateway:dev
+          command: [/worker]
+          ports:
+            - {name: admin, containerPort: 2113}
+          env:
+            - {name: LLMUX_WORKER_QUEUE, value: batch}
+            - {name: LLMUX_CONFIG, value: /etc/llmux/config.json}
+            - {name: GOMEMLIMIT, value: 230MiB}
+            - name: DATABASE_BASE_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: database}}
+            # O padrão do pool é uma conexão por CPU do nó, e o Postgres aceita 100.
+            - {name: LLMUX_DATABASE_URL, value: $(DATABASE_BASE_URL)&pool_max_conns=6}
+            - name: LLMUX_RABBITMQ_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: rabbitmq}}
+          # As chaves dos provedores pagos. Opcional: só o Ollama não precisa delas.
+          envFrom:
+            - secretRef: {name: provider-keys, optional: true}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            # Sem limite de CPU: ele estrangularia o processo com o nó ocioso.
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/llmux, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: llmux-config}

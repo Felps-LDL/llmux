@@ -1,0 +1,62 @@
+# Um Service para os dois workers: o rótulo component é o que eles têm em comum.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-metrics
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {component: worker}
+  ports:
+    - {name: admin, port: 2113}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-usage
+spec:
+  # Sem replicas: quem as define é o KEDA, e um número aqui desfaria a escala a cada apply.
+  selector:
+    matchLabels: {app: worker-usage}
+  template:
+    metadata:
+      labels: {app: worker-usage, component: worker}
+    spec:
+      enableServiceLinks: false
+      # Nenhum dos processos fala com a API do Kubernetes.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # O número do usuário nonroot da distroless.
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      # Até 10 s por mensagem em mãos.
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: worker
+          image: llmux-gateway:dev
+          command: [/worker]
+          ports:
+            - {name: admin, containerPort: 2113}
+          env:
+            # Sem config e sem chaves de provedor: este worker só grava o uso.
+            - {name: LLMUX_WORKER_QUEUE, value: usage}
+            - {name: GOMEMLIMIT, value: 115MiB}
+            - name: DATABASE_BASE_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: database}}
+            # O padrão do pool é uma conexão por CPU do nó, e o Postgres aceita 100.
+            - {name: LLMUX_DATABASE_URL, value: $(DATABASE_BASE_URL)&pool_max_conns=2}
+            - name: LLMUX_RABBITMQ_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: rabbitmq}}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            # Sem limite de CPU: ele estrangularia o processo com o nó ocioso.
+            limits: {memory: 128Mi}

@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  selector: {app: gateway}
+  ports:
+    - {name: http, port: 80, targetPort: http}
+---
+# Headless: o DNS devolve o endereço de cada réplica, para o Prometheus coletar todas.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-metrics
+spec:
+  clusterIP: None
+  # Inclui os pods que não estão prontos: é durante a subida e o desligamento que as
+  # métricas mais importam.
+  publishNotReadyAddresses: true
+  selector: {app: gateway}
+  ports:
+    - {name: admin, port: 2112}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2
+  strategy:
+    rollingUpdate:
+      # Um pod só sai depois de o substituto estar pronto.
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels: {app: gateway}
+  template:
+    metadata:
+      labels: {app: gateway}
+    spec:
+      enableServiceLinks: false
+      # Nenhum dos processos fala com a API do Kubernetes.
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        # O número do usuário nonroot da distroless.
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      # 5 s de preStop, 30 de pedidos em andamento, 10 no broker e 5 na contingência são
+      # 50 s no pior caso (ADR 0008).
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: gateway
+          image: llmux-gateway:dev
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: admin, containerPort: 2112}
+          lifecycle:
+            preStop:
+              # O SIGTERM e a saída do Service acontecem em paralelo; isto segura o SIGTERM
+              # até os pedidos pararem de chegar. A imagem não tem shell para um exec.
+              sleep: {seconds: 5}
+          env:
+            - {name: LLMUX_CONFIG, value: /etc/llmux/config.json}
+            - {name: GOMEMLIMIT, value: 460MiB}
+            - name: DATABASE_BASE_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: database}}
+            # O padrão do pool é uma conexão por CPU do nó, e o Postgres aceita 100.
+            - {name: LLMUX_DATABASE_URL, value: $(DATABASE_BASE_URL)&pool_max_conns=10}
+            - name: LLMUX_RABBITMQ_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: rabbitmq}}
+            - name: LLMUX_REDIS_URL
+              valueFrom: {secretKeyRef: {name: llmux-urls, key: redis}}
+          # As chaves dos provedores pagos. Opcional: só o Ollama não precisa delas.
+          envFrom:
+            - secretRef: {name: provider-keys, optional: true}
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+            periodSeconds: 2
+            failureThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi}
+            # Sem limite de CPU: ele estrangularia o processo com o nó ocioso.
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/llmux, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: llmux-config}

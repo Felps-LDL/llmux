@@ -43,10 +43,6 @@ existe; nenhum entra sem passar pela fase em andamento.
   que o gateway criou o evento, que viaja nele, e não a hora da gravação: uma reentrega
   tardia gravada no mês seguinte cairia em outra partição e passaria pelo `ON CONFLICT`.
   Origem: Fase 4, ADR 0006.
-- **Fase 5: `terminationGracePeriodSeconds: 60` no deployment do gateway.** O pior caso do
-  desligamento é de 45 s (30 de pedidos em andamento, 10 de dreno no broker e 5 de
-  contingência). Com o padrão de 30 s, o `SIGKILL` cortaria o dreno. Origem: Fase 4,
-  ADR 0006.
 - **Republicar o que está na dead-letter.** Hoje só à mão, pela interface do RabbitMQ.
   Origem: ADR 0006.
 - **Alertas sobre as filas.** Dead-letter acima de zero (alguém precisa olhar) e
@@ -64,9 +60,6 @@ existe; nenhum entra sem passar pela fase em andamento.
   nomeada no ADR 0007, decisão 4.
 - **Republicar lotes gravados e nunca publicados.** Um gateway que morre entre as duas
   etapas deixa o lote parado até expirar. Origem: ADR 0007.
-- **Fase 5: `terminationGracePeriodSeconds: 350` no deployment do worker.** A tentativa
-  (5 min com uma rota), mais 10 s, mais 30 s para gravar. Com o padrão de 30 s, o
-  `SIGKILL` deixaria linhas sem fechar, que seriam pagas de novo. Origem: ADR 0007.
 - **Espera por linha entre as tentativas de um lote.** Hoje a espera é de cada
   consumidor, e a mensagem devolvida vai para outro: 5 tentativas cabem em poucos
   segundos. Origem: ADR 0007.

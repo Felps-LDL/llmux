@@ -134,6 +134,22 @@ projeto não tem.
 Segredos não são versionados. O overlay do kind gera os dele com valores de
 desenvolvimento, os mesmos do compose.
 
+### Conexões e imagem
+
+**Cada deployment limita o seu pool no Postgres.** O padrão do pgx é uma conexão por CPU
+do nó, e 8 pods num nó de 12 CPUs somariam 96 das 100 aceitas, sem contar um rollout:
+
+| | Pods, no pior rollout | Conexões por pod | Total |
+|---|---|---|---|
+| Gateway | 3 | 10 | 30 |
+| `worker-usage` | 7 | 2 | 14 |
+| `worker-batch` | 1 | 6 | 6 |
+| **Total** | | | **50** |
+
+**A tag da imagem local é o id dela.** Com uma tag fixa, uma imagem nova não muda o
+manifesto, e os pods seguem com o código antigo. O build local vai sem o atestado de
+proveniência, que leva a data e mudaria o id a cada build.
+
 ## Fora desta decisão
 
 - **Alta disponibilidade de Postgres, Redis e RabbitMQ.** Entram como uma instância cada,

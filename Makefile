@@ -43,11 +43,24 @@ KUBECTL = kubectl --context kind-llmux
 k8s-up:
 	kind get clusters | grep -qx llmux || kind create cluster --config deploy/k8s/kind-cluster.yaml
 	docker build -t llmux-fakeollama:dev --target fakeollama .
+# Sem o atestado de proveniência, que leva a data do build: com ele, o id da imagem, que é
+# a tag, mudaria a cada build.
+	docker build --provenance=false -t $(IMAGE):dev .
 	kind load docker-image --name llmux llmux-fakeollama:dev
-	$(KUBECTL) apply -k deploy/k8s/overlays/kind
-	$(KUBECTL) -n llmux wait --for=condition=Available deployment --all --timeout=300s
+# As dependências antes: sem o banco, o gateway sai com erro, e os reinícios da subida
+# esconderiam um reinício de verdade.
+	$(KUBECTL) apply -k deploy/k8s/overlays/kind/deps
+	$(KUBECTL) -n llmux wait --for=condition=Available deployment/redis deployment/fakeollama --timeout=300s
 	$(KUBECTL) -n llmux rollout status statefulset/postgres --timeout=300s
 	$(KUBECTL) -n llmux rollout status statefulset/rabbitmq --timeout=300s
+# A tag é o id da imagem: com uma tag fixa, uma imagem nova não mudaria o manifesto, e os
+# pods continuariam com o código antigo.
+	TAG=$$(docker image inspect -f '{{slice .Id 7 19}}' $(IMAGE):dev) && \
+	docker tag $(IMAGE):dev $(IMAGE):$$TAG && \
+	kind load docker-image --name llmux $(IMAGE):$$TAG && \
+	$(KUBECTL) kustomize deploy/k8s/overlays/kind | sed "s#image: $(IMAGE):dev#image: $(IMAGE):$$TAG#" | $(KUBECTL) apply -f -
+	for d in prometheus gateway worker-usage worker-batch; do \
+		$(KUBECTL) -n llmux rollout status deployment/$$d --timeout=420s || exit 1; done
 
 k8s-down:
 	kind delete cluster --name llmux
