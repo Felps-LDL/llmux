@@ -5,7 +5,7 @@ LLMUX_DATABASE_URL ?= postgres://llmux:llmux@localhost:5432/llmux?sslmode=disabl
 LLMUX_REDIS_URL ?= redis://localhost:6379/0
 LLMUX_RABBITMQ_URL ?= amqp://llmux:llmux@localhost:5672/
 
-.PHONY: all build test lint run run-worker docker-build up down clean
+.PHONY: all build test lint run run-worker docker-build up down k8s-up k8s-down clean
 
 # all é o primeiro alvo para que `make` sem argumento rode o mesmo que o CI.
 all: lint test build
@@ -35,6 +35,22 @@ up:
 
 down:
 	docker compose -f deploy/docker-compose.yml down
+
+# O contexto vai explícito em todo comando: sem ele, o kubectl usaria o contexto ativo,
+# que pode ser outro cluster.
+KUBECTL = kubectl --context kind-llmux
+
+k8s-up:
+	kind get clusters | grep -qx llmux || kind create cluster --config deploy/k8s/kind-cluster.yaml
+	docker build -t llmux-fakeollama:dev --target fakeollama .
+	kind load docker-image --name llmux llmux-fakeollama:dev
+	$(KUBECTL) apply -k deploy/k8s/overlays/kind
+	$(KUBECTL) -n llmux wait --for=condition=Available deployment --all --timeout=300s
+	$(KUBECTL) -n llmux rollout status statefulset/postgres --timeout=300s
+	$(KUBECTL) -n llmux rollout status statefulset/rabbitmq --timeout=300s
+
+k8s-down:
+	kind delete cluster --name llmux
 
 clean:
 	rm -rf bin/ coverage.out

@@ -1,0 +1,56 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+spec:
+  clusterIP: None
+  selector: {app: rabbitmq}
+  ports:
+    - {name: amqp, port: 5672}
+    - {name: management, port: 15672}
+---
+# StatefulSet, e não Deployment: o RabbitMQ chama o nó de rabbit@<hostname> e guarda os
+# dados numa pasta com esse nome. Com um nome novo a cada pod, as filas sumiriam.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+spec:
+  serviceName: rabbitmq
+  selector:
+    matchLabels: {app: rabbitmq}
+  template:
+    metadata:
+      labels: {app: rabbitmq}
+    spec:
+      # Sem isto, o Kubernetes criaria variáveis RABBITMQ_* a partir do Service, e a
+      # imagem usa esse prefixo para a configuração dela.
+      enableServiceLinks: false
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.4-management-alpine
+          ports:
+            - containerPort: 5672
+            - containerPort: 15672
+          env:
+            - {name: RABBITMQ_DEFAULT_USER, value: llmux}
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom: {secretKeyRef: {name: passwords, key: rabbitmq}}
+          readinessProbe:
+            # TCP, e não rabbitmq-diagnostics: a probe roda como root e, chegando antes do
+            # servidor na primeira subida, criava o .erlang.cookie como root, que o
+            # servidor não conseguia ler. A 5672 só abre no fim da subida.
+            tcpSocket: {port: 5672}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 200m, memory: 256Mi}
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/rabbitmq}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 1Gi}

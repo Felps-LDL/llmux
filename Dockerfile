@@ -14,6 +14,16 @@ COPY . .
 # imagem; duas imagens seriam dois builds que podem sair com versões diferentes.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/gateway ./cmd/worker
 
+# O provedor falso do cluster local, numa imagem própria: código de teste não entra na de
+# produção. Só é construído com --target fakeollama.
+FROM build AS build-fakeollama
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/fakeollama ./cmd/fakeollama
+
+FROM gcr.io/distroless/static-debian12:nonroot AS fakeollama
+COPY --from=build-fakeollama /out/fakeollama /
+USER nonroot:nonroot
+ENTRYPOINT ["/fakeollama"]
+
 # static em vez de scratch: traz certificados raiz (HTTPS aos provedores),
 # tzdata e o usuário nonroot. Trade-offs no ADR 0001.
 FROM gcr.io/distroless/static-debian12:nonroot

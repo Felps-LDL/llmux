@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: fakeollama
+spec:
+  selector: {app: fakeollama}
+  ports:
+    - port: 11434
+---
+# Uma réplica: /stats conta as chamadas simultâneas na memória do processo.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fakeollama
+spec:
+  selector:
+    matchLabels: {app: fakeollama}
+  template:
+    metadata:
+      labels: {app: fakeollama}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # O número do usuário nonroot da distroless: com o nome, que é o que a imagem
+        # declara, o Kubernetes não consegue verificar que não é root.
+        runAsUser: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: fakeollama
+          image: llmux-fakeollama:dev
+          imagePullPolicy: Never
+          env:
+            - {name: FAKE_LATENCY, value: 500ms}
+          ports:
+            - containerPort: 11434
+          readinessProbe:
+            httpGet: {path: /healthz, port: 11434}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 16Mi}
+            limits: {memory: 64Mi}

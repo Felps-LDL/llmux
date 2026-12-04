@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llmux
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - rabbitmq.yaml
+  - redis.yaml
+  - fakeollama.yaml
+# Valores de desenvolvimento, os mesmos do compose. O nome ganha um hash do conteúdo:
+# trocar uma senha muda o nome e reinicia quem a usa.
+secretGenerator:
+  - name: passwords
+    literals:
+      - postgres=llmux
+      - rabbitmq=llmux
