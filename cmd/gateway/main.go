@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Felps-LDL/llmux/internal/admin"
 	"github.com/Felps-LDL/llmux/internal/api"
 	"github.com/Felps-LDL/llmux/internal/cache"
 	"github.com/Felps-LDL/llmux/internal/depth"
@@ -144,7 +145,7 @@ func serve(ctx context.Context, ln net.Listener, handler http.Handler) error {
 // run concentra a lógica fora do main para ser testável: retorna erro em vez
 // de chamar os.Exit e escreve num io.Writer em vez de os.Stdout. args são os
 // argumentos sem o nome do programa.
-func run(ctx context.Context, args []string, getenv func(string) string, stdout io.Writer) error {
+func run(ctx context.Context, args []string, getenv func(string) string, stdout io.Writer) (err error) {
 	s := loadSettings(getenv)
 	if err := telemetry.SetupLogger(s.LogLevel, stdout); err != nil {
 		return err
@@ -175,6 +176,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	if err != nil {
 		return err
 	}
+	metrics := telemetry.NewMetrics(r.CircuitStates)
+
+	// Antes do banco, para o processo responder que está vivo durante as migrations. O
+	// defer vem antes dos outros, e por isso fecha por último: os contadores do
+	// desligamento ainda podem ser coletados.
+	mln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", s.MetricsAddr)
+	if err != nil {
+		return fmt.Errorf("abrindo porta administrativa: %w", err)
+	}
+	adm, ctx := admin.Start(ctx, mln, metrics.Handler())
+	defer func() { err = errors.Join(err, adm.Close()) }()
+
 	pool, err := openStore(s.DatabaseURL)
 	if err != nil {
 		return err
@@ -185,8 +198,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		return err
 	}
 	defer func() { _ = rdb.Close() }()
-
-	metrics := telemetry.NewMetrics(r.CircuitStates)
 
 	// A variável ausente é erro de configuração; o broker fora do ar, não: é o caso que
 	// o ADR 0006 trata, e o emissor manda os eventos para a contingência.
@@ -222,16 +233,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		_ = inspector.Close()
 	}()
 
-	// As portas são abertas antes de anunciar os endereços, para uma porta ocupada ser
-	// um erro na subida. Usa context.Background porque o ctx só significa "encerrar".
+	// A porta é aberta antes de anunciar os endereços, para uma porta ocupada ser um
+	// erro na subida. Usa context.Background porque o ctx só significa "encerrar".
 	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", s.Addr)
 	if err != nil {
 		return fmt.Errorf("abrindo porta: %w", err)
-	}
-	mln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", s.MetricsAddr)
-	if err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("abrindo porta de métricas: %w", err)
 	}
 	slog.Info("gateway no ar", "addr", ln.Addr().String(), "metrics_addr", mln.Addr().String())
 
@@ -256,34 +262,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		BatchLimits: api.BatchLimits{LinesPerDay: cfg.Batch.LinesPerDay, MaxTokensPerLine: cfg.Batch.MaxTokensPerLine},
 	}).Handler()
 
-	return serveAll(ctx, []listener{{ln, handler}, {mln, metrics.Handler()}})
-}
-
-type listener struct {
-	ln      net.Listener
-	handler http.Handler
-}
-
-// serveAll atende em todas as portas até o ctx ser cancelado. Se uma falhar, as
-// outras são encerradas: um gateway que perdeu a porta das métricas continuaria
-// atendendo sem ninguém conseguir observá-lo.
-func serveAll(ctx context.Context, listeners []listener) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	errs := make(chan error, len(listeners))
-	for _, l := range listeners {
-		go func() { errs <- serve(ctx, l.ln, l.handler) }()
-	}
-
-	var failures []error
-	for range listeners {
-		if err := <-errs; err != nil {
-			failures = append(failures, err)
-			cancel()
-		}
-	}
-	return errors.Join(failures...)
+	adm.Ready()
+	return serve(ctx, ln, handler)
 }
 
 const keysUsage = "uso: gateway keys create -name NOME [-rpm N] [-tpm N] [-batch-lines N] [-batch-max-tokens N] | gateway keys revoke -id ID"

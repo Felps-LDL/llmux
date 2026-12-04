@@ -1,6 +1,6 @@
 # ADR 0008 — Kubernetes e escala pela fila
 
-- Status: decisões 1, 2 e 6 aceitas; 3, 4 e 5 propostas
+- Status: aceito
 - Data: 2026-12-04
 - Fase: 5
 
@@ -85,7 +85,12 @@ Nenhum dos dois binários tem hoje um endpoint de saúde.
   dividem o mesmo Postgres: se a readiness dependesse dele, uma queda tiraria todas de uma
   vez, e o cliente receberia conexão recusada em vez de um erro do gateway.
 
-O worker não recebe tráfego e só precisa da liveness, na porta de métricas.
+O worker não recebe tráfego e só precisa da liveness.
+
+Os endpoints ficam na porta das métricas, que muda em dois pontos: **abre antes do banco**,
+ou uma migration de minutos pareceria um processo morto, e **fecha por último**. Antes, ela
+fechava na hora do `SIGTERM`: a readiness não teria quem respondesse, e os eventos perdidos
+no desligamento nunca seriam coletados.
 
 ### 4. O desligamento do gateway espera o tráfego parar
 

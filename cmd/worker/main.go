@@ -11,15 +11,16 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Felps-LDL/llmux/internal/admin"
 	"github.com/Felps-LDL/llmux/internal/config"
 	"github.com/Felps-LDL/llmux/internal/queue"
+	"github.com/Felps-LDL/llmux/internal/router"
 	"github.com/Felps-LDL/llmux/internal/store"
 	"github.com/Felps-LDL/llmux/internal/telemetry"
 	"github.com/Felps-LDL/llmux/internal/wiring"
@@ -29,6 +30,7 @@ import (
 const (
 	databaseURLEnv = "LLMUX_DATABASE_URL"
 	rabbitMQURLEnv = "LLMUX_RABBITMQ_URL"
+	queuesEnv      = "LLMUX_WORKER_QUEUE"
 
 	defaultConfigPath = "config.json"
 	// Diferente da porta do gateway, para os dois rodarem na mesma máquina.
@@ -47,7 +49,23 @@ const (
 	expireInterval = time.Minute
 )
 
-func run(ctx context.Context, getenv func(string) string, stdout io.Writer) error {
+// queues diz quais filas este processo consome. Separá-las deixa a de uso escalar sem
+// multiplicar as chamadas de lote (ADR 0008).
+type queues struct{ usage, batch bool }
+
+func parseQueues(v string) (queues, error) {
+	switch v {
+	case "":
+		return queues{usage: true, batch: true}, nil
+	case "usage":
+		return queues{usage: true}, nil
+	case "batch":
+		return queues{batch: true}, nil
+	}
+	return queues{}, fmt.Errorf("%s = %q: use usage, batch ou vazio para as duas", queuesEnv, v)
+}
+
+func run(ctx context.Context, getenv func(string) string, stdout io.Writer) (err error) {
 	if err := telemetry.SetupLogger(getenv("LLMUX_LOG_LEVEL"), stdout); err != nil {
 		return err
 	}
@@ -57,54 +75,72 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 			return fmt.Errorf("a variável %s é obrigatória", name)
 		}
 	}
-	cfg, err := wiring.LoadConfig(cmp.Or(getenv("LLMUX_CONFIG"), defaultConfigPath))
+	q, err := parseQueues(getenv(queuesEnv))
 	if err != nil {
 		return err
 	}
-	r, err := wiring.BuildRouter(cfg, cfg.Batch.AttemptTimeout, getenv)
-	if err != nil {
-		return err
+
+	// Só o lote chama provedores: o worker de uso sobe sem config e sem as chaves deles.
+	var cfg *config.Config
+	var r *router.Router
+	circuits := func() map[string]int { return nil }
+	if q.batch {
+		if cfg, err = wiring.LoadConfig(cmp.Or(getenv("LLMUX_CONFIG"), defaultConfigPath)); err != nil {
+			return err
+		}
+		if r, err = wiring.BuildRouter(cfg, cfg.Batch.AttemptTimeout, getenv); err != nil {
+			return err
+		}
+		circuits = r.CircuitStates
 	}
+	metrics := telemetry.NewMetrics(circuits)
+
+	// Antes do banco, e a última a fechar (ver o pacote admin).
+	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", cmp.Or(getenv("LLMUX_METRICS_ADDR"), defaultMetricsAddr))
+	if err != nil {
+		return fmt.Errorf("abrindo porta administrativa: %w", err)
+	}
+	adm, ctx := admin.Start(ctx, ln, metrics.Handler())
+	defer func() { err = errors.Join(err, adm.Close()) }()
+
 	pool, err := store.Open(databaseURL)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
 	st := store.New(pool)
-	metrics := telemetry.NewMetrics(r.CircuitStates)
-
-	// Uma porta ocupada é um erro na subida, antes de consumir qualquer mensagem.
-	ln, err := new(net.ListenConfig).Listen(context.Background(), "tcp", cmp.Or(getenv("LLMUX_METRICS_ADDR"), defaultMetricsAddr))
-	if err != nil {
-		return fmt.Errorf("abrindo porta de métricas: %w", err)
-	}
 
 	// O consumidor se reconecta sozinho: o broker fora na subida não é erro, só
 	// atrasa o consumo até ele voltar.
-	consumers := []*queue.Consumer{queue.NewConsumer(rabbitMQURL, worker.NewHandler(st), queue.DefaultConsumerOptions())}
-	batchOpts := queue.DefaultConsumerOptions()
-	batchOpts.HandlerTimeout = batchTimeout(cfg)
-	handler := worker.NewBatchHandler(worker.BatchOptions{
-		Store: st, Router: r, Prices: cfg.Prices, Metrics: metrics,
-		MaxAttempts: batchMaxAttempts, SaveTimeout: batchSaveTimeout, SaveRetry: batchSaveRetry,
-	})
-	for range batchConcurrency {
-		consumers = append(consumers, queue.NewBatchConsumer(rabbitMQURL, handler, batchOpts))
+	var consumers []*queue.Consumer
+	if q.usage {
+		consumers = append(consumers, queue.NewConsumer(rabbitMQURL, worker.NewHandler(st), queue.DefaultConsumerOptions()))
 	}
-	slog.Info("worker no ar", "metrics_addr", ln.Addr().String(), "batch_concurrency", batchConcurrency)
-	return serve(ctx, ln, metrics.Handler(), func(ctx context.Context) {
-		var wg sync.WaitGroup
-		for _, c := range consumers {
-			wg.Go(func() {
-				// Run só termina com o ctx.
-				if err := c.Run(ctx); err != nil {
-					slog.Error("consumidor", "error", err)
-				}
-			})
+	var wg sync.WaitGroup
+	if q.batch {
+		opts := queue.DefaultConsumerOptions()
+		opts.HandlerTimeout = batchTimeout(cfg)
+		handler := worker.NewBatchHandler(worker.BatchOptions{
+			Store: st, Router: r, Prices: cfg.Prices, Metrics: metrics,
+			MaxAttempts: batchMaxAttempts, SaveTimeout: batchSaveTimeout, SaveRetry: batchSaveRetry,
+		})
+		for range batchConcurrency {
+			consumers = append(consumers, queue.NewBatchConsumer(rabbitMQURL, handler, opts))
 		}
 		wg.Go(func() { expireBatches(ctx, st) })
-		wg.Wait()
-	})
+	}
+	for _, c := range consumers {
+		wg.Go(func() {
+			// Run só termina com o ctx.
+			if err := c.Run(ctx); err != nil {
+				slog.Error("consumidor", "error", err)
+			}
+		})
+	}
+	slog.Info("worker no ar", "metrics_addr", ln.Addr().String(), "usage", q.usage, "batch", q.batch)
+	adm.Ready()
+	wg.Wait()
+	return nil
 }
 
 // batchTimeout é o prazo de uma linha: todas as rotas do modelo com mais rotas, cada
@@ -115,29 +151,6 @@ func batchTimeout(cfg *config.Config) time.Duration {
 		routes = max(routes, len(m))
 	}
 	return time.Duration(routes)*cfg.Batch.AttemptTimeout + 10*time.Second
-}
-
-// serve roda work até o ctx ser cancelado, com as métricas no ar até o fim: é durante o
-// desligamento que uma linha demorada precisa ser vista. Sem as métricas, para tudo: um
-// worker que ninguém consegue observar parece saudável.
-func serve(ctx context.Context, ln net.Listener, metrics http.Handler, work func(context.Context)) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	mux := http.NewServeMux()
-	mux.Handle("GET /metrics", metrics)
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	failed := make(chan error, 1)
-	go func() {
-		err := srv.Serve(ln)
-		if !errors.Is(err, http.ErrServerClosed) {
-			failed <- fmt.Errorf("servindo métricas: %w", err)
-			cancel()
-		}
-		close(failed)
-	}()
-	work(ctx)
-	_ = srv.Close()
-	return <-failed
 }
 
 func expireBatches(ctx context.Context, st *store.Store) {

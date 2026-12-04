@@ -25,6 +25,7 @@ import (
 	"github.com/Felps-LDL/llmux/internal/queue"
 	"github.com/Felps-LDL/llmux/internal/router"
 	"github.com/Felps-LDL/llmux/internal/store"
+	"github.com/Felps-LDL/llmux/internal/usage"
 )
 
 // fakeOllama fala o protocolo do Ollama. O conteúdo do pedido decide a resposta:
@@ -77,7 +78,7 @@ func (f *fakeOllama) count(content string) int {
 // workerBinary é o binário de verdade do worker, para o teste poder matá-lo com SIGKILL:
 // uma goroutine não morre no meio de uma chamada.
 type workerBinary struct {
-	path, config, dsn, broker, metrics string
+	path, queue, config, dsn, broker, metrics string
 }
 
 func (w workerBinary) start(t *testing.T) (kill func()) {
@@ -85,7 +86,7 @@ func (w workerBinary) start(t *testing.T) (kill func()) {
 	// Sem o cancelamento do teste: quem mata o processo é kill.
 	cmd := exec.CommandContext(context.Background(), w.path)
 	cmd.Env = append(os.Environ(), "LLMUX_DATABASE_URL="+w.dsn, "LLMUX_RABBITMQ_URL="+w.broker,
-		"LLMUX_CONFIG="+w.config, "LLMUX_METRICS_ADDR="+w.metrics)
+		"LLMUX_WORKER_QUEUE="+w.queue, "LLMUX_CONFIG="+w.config, "LLMUX_METRICS_ADDR="+w.metrics)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
@@ -162,7 +163,7 @@ func TestLotesComOSDKDaOpenAI(t *testing.T) {
 	}
 	metricsAddr := ln.Addr().String()
 	_ = ln.Close()
-	w := workerBinary{path: bin, config: cfg, dsn: dsn, broker: broker, metrics: metricsAddr}
+	w := workerBinary{path: bin, queue: "batch", config: cfg, dsn: dsn, broker: broker, metrics: metricsAddr}
 
 	pool, err := store.Open(dsn)
 	if err != nil {
@@ -327,6 +328,53 @@ func TestLotesComOSDKDaOpenAI(t *testing.T) {
 	t.Run("acima da cota", func(t *testing.T) {
 		_, err := create(client("pequena", store.Limits{BatchLinesPerDay: 2}), "a", "b", "c")
 		wantStatus("acima da cota", err, http.StatusTooManyRequests)
+	})
+}
+
+// Verifica a separação das filas com os binários: o de lote não toca na fila de uso, por
+// mais que ela cresça, e o de uso sobe sem config nem chave de provedor e a esvazia.
+func TestWorkersConsomemFilasSeparadas(t *testing.T) {
+	dsn, broker := startInfra(t)
+	bin := filepath.Join(t.TempDir(), "worker")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../../cmd/worker").CombinedOutput(); err != nil {
+		t.Fatalf("compilando o worker: %v\n%s", err, out)
+	}
+	pool, err := store.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	_, key, err := store.New(pool).CreateKey(t.Context(), "filas", store.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := queue.NewPublisher(broker)
+	t.Cleanup(func() { _ = pub.Close() })
+	e := usage.Event{Version: usage.EventVersion, ID: usage.NewEventID(), CreatedAt: time.Now(), APIKeyID: key.ID}
+	if _, err := pub.Publish(t.Context(), []usage.Event{e}); err != nil {
+		t.Fatal(err)
+	}
+	inspector := queue.NewInspector(broker)
+	t.Cleanup(func() { _ = inspector.Close() })
+	depth := func() int {
+		d, err := inspector.Depths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d[queue.UsageQueue]
+	}
+
+	batch := workerBinary{path: bin, queue: "batch", config: "../../config.example.json", dsn: dsn, broker: broker, metrics: "127.0.0.1:0"}
+	kill := batch.start(t)
+	time.Sleep(3 * time.Second)
+	if n := count(t, pool, `SELECT count(*) FROM usage_events`); n != 0 || depth() != 1 {
+		t.Errorf("com o worker de lote: %d gravados e %d na fila, want 0 e 1", n, depth())
+	}
+	kill()
+
+	workerBinary{path: bin, queue: "usage", config: "/nao/existe", dsn: dsn, broker: broker, metrics: "127.0.0.1:0"}.start(t)
+	waitFor(t, "o worker de uso gravar", 20*time.Second, func() bool {
+		return count(t, pool, `SELECT count(*) FROM usage_events`) == 1
 	})
 }
 
