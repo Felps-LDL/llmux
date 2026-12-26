@@ -5,6 +5,13 @@ resources:
   - ../../base
   - deps
   - prometheus.yaml
+patches:
+  # O KEDA roda em outro namespace, então o endereço vai completo.
+  - target: {kind: ScaledObject, name: worker-usage}
+    patch: |-
+      - op: replace
+        path: /spec/triggers/0/metadata/serverAddress
+        value: http://prometheus.llmux.svc.cluster.local:9090
 configMapGenerator:
   - name: llmux-config
     files: [config.json=config.kind.json]

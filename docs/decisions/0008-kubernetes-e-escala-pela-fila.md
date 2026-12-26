@@ -171,6 +171,24 @@ Num cluster kind, com tudo o que os manifestos criam:
 7. com o `worker-usage` em 5 réplicas, o provedor não recebe mais de 4 chamadas de lote
    simultâneas.
 
+### Medido no kind (critérios 1 a 4 e 7)
+
+| Critério | Resultado |
+|---|---|
+| 1. Fila cheia | 5.000 eventos com o KEDA pausado em 0; ao soltar, **4** réplicas em 10 s. O HPA leu a fila já em 3.643, e 3.643 / 1.000 arredonda para 4 |
+| 2. Fila vazia | Desceu a 1 dois minutos depois, pela estabilização. 29.000 pedidos, **29.000 gravados**, dead-letter vazia |
+| 3. RabbitMQ fora por 4 min, com 5 réplicas | **Ficaram 5.** `Fallback` ativo em 1 min (3 falhas) |
+| 3, controle com `ignoreNullValues: true` | **Caíram para 1** com o RabbitMQ fora, e o `Fallback` nunca entrou |
+| 4. Prometheus fora por 4 min, com 5 réplicas | Ficaram 5 |
+| 7. Lote de 40 linhas com 5 réplicas de uso | Máximo de **4** chamadas simultâneas ao provedor |
+
+O controle é o que prova a decisão: sem ele, "as réplicas ficaram" poderia ser só a
+estabilização demorando.
+
+Na primeira subida, o `keda-operator` reinicia uma vez, com código 0: ele gera os
+certificados do webhook e sai de propósito para carregá-los
+(`RestartOnSecretRefresh`).
+
 ## Consequências
 
 - **A escala depende do Prometheus.** Com ele fora, as réplicas congelam. É a falha

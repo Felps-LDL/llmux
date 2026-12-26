@@ -1,0 +1,37 @@
+# O KEDA cria e controla o HPA do worker de uso pela profundidade da fila (ADR 0008).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker-usage
+spec:
+  scaleTargetRef:
+    name: worker-usage
+  # Com 0, o primeiro evento esperaria um pod nascer.
+  minReplicaCount: 1
+  # Cada pod abre até 2 conexões no Postgres (ver o deployment).
+  maxReplicaCount: 5
+  # Sem métrica, as réplicas ficam como estão: nem subir nem descer tem justificativa.
+  fallback:
+    failureThreshold: 3
+    replicas: 1
+    behavior: currentReplicas
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          # O padrão do HPA é 300 s. Mais curto, uma fila que oscila faria pods nascerem e
+          # morrerem a cada minuto.
+          stabilizationWindowSeconds: 120
+  triggers:
+    - type: prometheus
+      metadata:
+        # Vem do overlay: depende de onde o Prometheus roda.
+        serverAddress: http://prometheus-do-ambiente:9090
+        # max, e não sum: cada réplica do gateway informa o mesmo número.
+        query: max(llm_queue_depth{queue="llmux.usage"})
+        # Mensagens por réplica: perto de 5 s de trabalho, pela medição de 210 por
+        # segundo com prefetch 1.
+        threshold: "1000"
+        # O padrão transforma um resultado vazio em 0, e o gateway apaga a série quando
+        # não consegue ler o broker: os workers seriam reduzidos com a fila crescendo.
+        ignoreNullValues: "false"

@@ -1,8 +1,10 @@
 # A aplicação, sem ambiente. O overlay fornece o ConfigMap llmux-config, o Secret llmux-urls
-# e, com provedores pagos, o Secret provider-keys.
+# e, com provedores pagos, o Secret provider-keys. O ScaledObject exige o KEDA no cluster,
+# e o overlay define onde está o Prometheus.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - gateway.yaml
   - worker-usage.yaml
+  - worker-usage-scaling.yaml
   - worker-batch.yaml

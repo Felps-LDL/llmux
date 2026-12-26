@@ -40,7 +40,19 @@ down:
 # que pode ser outro cluster.
 KUBECTL = kubectl --context kind-llmux
 
-k8s-up:
+# O manifesto oficial do KEDA, conferido: ele instala permissões amplas no cluster, e um
+# arquivo trocado na release seria aplicado sem ninguém ver.
+KEDA_VERSION = 2.21.1
+KEDA_SHA256 = a84d4e6a53df3ad88f6a69e3288b6cbbd699746f9deaea8c7237cbc345061d58
+KEDA_FILE = bin/keda-$(KEDA_VERSION).yaml
+
+$(KEDA_FILE):
+	mkdir -p bin
+	curl -fsSLo $@.tmp https://github.com/kedacore/keda/releases/download/v$(KEDA_VERSION)/keda-$(KEDA_VERSION).yaml
+	echo "$(KEDA_SHA256)  $@.tmp" | sha256sum -c --quiet
+	mv $@.tmp $@
+
+k8s-up: $(KEDA_FILE)
 	kind get clusters | grep -qx llmux || kind create cluster --config deploy/k8s/kind-cluster.yaml
 	docker build -t llmux-fakeollama:dev --target fakeollama .
 # Sem o atestado de proveniência, que leva a data do build: com ele, o id da imagem, que é
@@ -53,6 +65,9 @@ k8s-up:
 	$(KUBECTL) -n llmux wait --for=condition=Available deployment/redis deployment/fakeollama --timeout=300s
 	$(KUBECTL) -n llmux rollout status statefulset/postgres --timeout=300s
 	$(KUBECTL) -n llmux rollout status statefulset/rabbitmq --timeout=300s
+# server-side: os CRDs do KEDA passam do limite da anotação que o apply comum grava.
+	$(KUBECTL) apply --server-side -f $(KEDA_FILE)
+	$(KUBECTL) -n keda wait --for=condition=Available deployment --all --timeout=300s
 # A tag é o id da imagem: com uma tag fixa, uma imagem nova não mudaria o manifesto, e os
 # pods continuariam com o código antigo.
 	TAG=$$(docker image inspect -f '{{slice .Id 7 19}}' $(IMAGE):dev) && \
